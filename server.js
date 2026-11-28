@@ -1023,8 +1023,7 @@ app.post('/api/buy-electricity', async (req, res) => {
         });
     }
 });
-                   
-                              // ==========================================
+                                                 // ==========================================
 // ₦5,000 SPEND VIP TELEGRAM REWARD CHECK
 // ==========================================
 app.get('/api/vip-reward', async (req, res) => {
