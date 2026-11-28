@@ -818,6 +818,212 @@ app.post('/api/buy-cable', async (req, res) => {
         });
     }
 });
+const ELECTRICITY_PROFIT_MARGIN = 100;
+const ELECTRICITY_PROVIDERS = [
+    { code: 'aba-electric', name: 'Aba Electric (ABEDC)', minPrepaid: 500, minPostpaid: 500 },
+    { code: 'abuja-electric', name: 'Abuja Electricity Distribution (AEDC)', minPrepaid: 1000, minPostpaid: 1000 },
+    { code: 'benin-electric', name: 'Benin Electricity (BEDC)', minPrepaid: 1000, minPostpaid: 500 },
+    { code: 'eko-electric', name: 'Eko Electric (EKEDC)', minPrepaid: 1000, minPostpaid: 500 },
+    { code: 'enugu-electric', name: 'Enugu Electric (EEDC)', minPrepaid: 500, minPostpaid: 500 },
+    { code: 'ibadan-electric', name: 'IBEDC - Ibadan Electric', minPrepaid: 2000, minPostpaid: 2000 },
+    { code: 'ikeja-electric', name: 'Ikeja Electric (IKEDC)', minPrepaid: 1000, minPostpaid: 500 },
+    { code: 'jos-electric', name: 'Jos Electric (JED)', minPrepaid: 1000, minPostpaid: 500 },
+    { code: 'kaduna-electric', name: 'Kaduna Electric (KAEDCO)', minPrepaid: 1200, minPostpaid: 500 },
+    { code: 'kano-electric', name: 'KEDCO - Kano Electric', minPrepaid: 500, minPostpaid: 500 },
+    { code: 'portharcourt-electric', name: 'PHED - Port Harcourt Electric', minPrepaid: 500, minPostpaid: 500 },
+    { code: 'yola-electric', name: 'Yola Electric Disco (YEDC)', minPrepaid: 500, minPostpaid: 500 }
+];
+
+// Fetch live electricity providers (with fallback to known DisCos)
+app.get('/api/electricity-providers', async (_req, res) => {
+    try {
+        const response = await axios.get(
+            'https://api.bigisub.ng/api/v2/bills/electricity/providers/',
+            { headers: getBigisubHeaders() }
+        );
+        const rawList = response.data && response.data.data && Array.isArray(response.data.data.providers)
+            ? response.data.data.providers
+            : (Array.isArray(response.data && response.data.data) ? response.data.data : []);
+
+        if (rawList.length > 0) {
+            const providers = rawList.map(p => ({
+                code: String(p.code || '').trim(),
+                name: String(p.name || p.description || p.code || 'Disco').trim(),
+                minPrepaid: Number(p.min_amount || 500),
+                minPostpaid: Number(p.min_postpaid || p.min_amount || 500)
+            })).filter(p => p.code);
+            return res.json({ success: true, providers });
+        }
+    } catch (err) {
+        console.warn('Electricity providers fallback:', err.message);
+    }
+
+    return res.json({ success: true, providers: ELECTRICITY_PROVIDERS });
+});
+
+// Verify electricity meter before payment
+app.post('/api/verify-meter', async (req, res) => {
+    const { company, meterNo, meterType } = req.body || {};
+    const cleanCompany = String(company || '').trim().toLowerCase();
+    const cleanMeterNo = String(meterNo || '').trim();
+    const cleanMeterType = String(meterType || 'prepaid').trim().toLowerCase();
+
+    if (!cleanCompany) {
+        return res.status(400).json({ success: false, message: 'Please select an electricity provider.' });
+    }
+    if (!cleanMeterNo || cleanMeterNo.length < 6) {
+        return res.status(400).json({ success: false, message: 'Please enter a valid meter number.' });
+    }
+    if (!['prepaid', 'postpaid'].includes(cleanMeterType)) {
+        return res.status(400).json({ success: false, message: 'Meter type must be prepaid or postpaid.' });
+    }
+
+    try {
+        const response = await axios.post(
+            'https://api.bigisub.ng/api/v2/bills/electricity/verify/',
+            {
+                company: cleanCompany,
+                meter_no: cleanMeterNo,
+                meter_type: cleanMeterType
+            },
+            { headers: getBigisubHeaders() }
+        );
+
+        const body = response.data || {};
+        const info = body.data || body;
+        const customerName = String(info.customer_name || info.Customer_name || info.name || '').trim();
+
+        if (body.success === false || !customerName) {
+            return res.status(400).json({
+                success: false,
+                message: body.message || 'Meter number could not be verified.'
+            });
+        }
+
+        return res.json({
+            success: true,
+            customerName,
+            customerAddress: String(info.customer_address || info.Customer_address || '').trim(),
+            meterNumber: String(info.meter_number || cleanMeterNo),
+            meterType: String(info.meter_type || cleanMeterType),
+            disco: String(info.disco || cleanCompany)
+        });
+    } catch (err) {
+        console.error('Meter verify error:', err.message, err.response?.data || '');
+        const apiMsg = err.response?.data?.message;
+        return res.status(400).json({
+            success: false,
+            message: apiMsg || 'Unable to verify meter number right now.'
+        });
+    }
+});
+
+// Pay electricity bill & retrieve prepaid token
+app.post('/api/buy-electricity', async (req, res) => {
+    const targetPhone = getRequestPhone(req);
+    if (!targetPhone) {
+        return res.json({ success: false, message: 'Please log in first.' });
+    }
+
+    const { company, meterNo, meterType, phone, amount, customerName, customerAddress, pin } = req.body || {};
+    const cleanCompany = String(company || '').trim().toLowerCase();
+    const cleanMeterNo = String(meterNo || '').trim();
+    const cleanMeterType = String(meterType || 'prepaid').trim().toLowerCase();
+    const cleanRecipientPhone = String(phone || targetPhone).trim();
+    const cleanCustomerName = String(customerName || '').trim();
+    const cleanCustomerAddress = String(customerAddress || '').trim();
+    const cleanPin = String(pin || '').trim();
+    const billAmount = Number(amount);
+
+    if (!cleanCompany || !cleanMeterNo || !['prepaid', 'postpaid'].includes(cleanMeterType)) {
+        return res.json({ success: false, message: 'Please complete provider, meter type, and meter number.' });
+    }
+    if (!cleanCustomerName) {
+        return res.json({ success: false, message: 'Please verify the meter number first.' });
+    }
+    if (!billAmount || billAmount < 500) {
+        return res.json({ success: false, message: 'Enter a valid electricity amount (minimum ₦500).' });
+    }
+
+    const totalCharge = Number((billAmount + ELECTRICITY_PROFIT_MARGIN).toFixed(2));
+    const bigisubPin = String(process.env.BIGISUB_ACCOUNT_PIN || process.env.BIGISUB_PIN || '').trim();
+
+    try {
+        const userRes = await turso.execute({
+            sql: 'SELECT * FROM users WHERE phone = ?',
+            args: [targetPhone]
+        });
+        const user = userRes.rows[0];
+
+        if (!user) {
+            return res.json({ success: false, message: 'User session not found.' });
+        }
+        if (cleanPin !== String(user.pin)) {
+            return res.json({ success: false, message: 'Incorrect transaction PIN.' });
+        }
+        if (Number(user.walletBalance || 0) < totalCharge) {
+            return res.json({ success: false, message: 'Insufficient wallet balance. Please fund your wallet.' });
+        }
+
+        const payload = {
+            company: cleanCompany,
+            meter_no: cleanMeterNo,
+            meter_type: cleanMeterType,
+            phone_number: cleanRecipientPhone,
+            amount: billAmount,
+            Customer_name: cleanCustomerName,
+            pin: bigisubPin || cleanPin
+        };
+        if (cleanCustomerAddress) {
+            payload.Customer_address = cleanCustomerAddress;
+        }
+
+        const bigisubRes = await axios.post(
+            'https://api.bigisub.ng/api/v2/bills/electricity/pay/',
+            payload,
+            { headers: getBigisubHeaders() }
+        );
+
+        const bigisubData = bigisubRes.data || {};
+        if (bigisubData.success === false) {
+            return res.json({
+                success: false,
+                message: bigisubData.message || 'Electricity bill payment failed.'
+            });
+        }
+
+        const newBalance = Number((Number(user.walletBalance || 0) - totalCharge).toFixed(2));
+        const newTotalSpent = Number((Number(user.totalSpent || 0) + totalCharge).toFixed(2));
+
+        await turso.execute({
+            sql: 'UPDATE users SET walletBalance = ?, totalSpent = ? WHERE phone = ?',
+            args: [newBalance, newTotalSpent, targetPhone]
+        });
+
+        const txData = bigisubData.data || {};
+        const token = txData.token || bigisubData.token || null;
+        const units = txData.units || bigisubData.units || null;
+        const ref = txData.reference || txData.transaction_id || bigisubData.reference || 'N/A';
+
+        return res.json({
+            success: true,
+            message: `Electricity payment successful for ${cleanCustomerName} (${cleanMeterNo})!`,
+            token,
+            units,
+            newBalance,
+            totalSpent: newTotalSpent,
+            reference: ref
+        });
+    } catch (err) {
+        console.error('Electricity payment error:', err.message, err.response?.data || '');
+        const apiMsg = err.response?.data?.message;
+        return res.json({
+            success: false,
+            message: apiMsg || 'Electricity payment failed. Please try again.'
+        });
+    }
+});
+        
            
                               // ==========================================
 // ₦5,000 SPEND VIP TELEGRAM REWARD CHECK
