@@ -621,6 +621,204 @@ app.post('/api/buy-data', async (req, res) => {
         return res.json({ success: false, message: "Data purchase failed. Please try again." });
     }
 });
+const CABLE_PROFIT_MARGIN = 100;
+const VALID_CABLE_PROVIDERS = ['dstv', 'gotv', 'startimes', 'showmax'];
+
+function getBigisubHeaders() {
+    const token = String(process.env.BIGISUB_API_TOKEN || process.env.BIGISUB_TOKEN || '').trim();
+    return {
+        Authorization: `Token ${token}`,
+        'Content-Type': 'application/json'
+    };
+}
+
+// Fetch Cable TV plans from Bigisub and add ₦100 profit margin per plan
+app.get('/api/cable-plans', async (req, res) => {
+    const rawProvider = String((req.query && req.query.provider) || '').trim().toLowerCase();
+    const provider = VALID_CABLE_PROVIDERS.includes(rawProvider) ? rawProvider : '';
+
+    try {
+        const url = provider
+            ? `https://api.bigisub.ng/api/v2/vtu/cable/plans/?cable_name=${encodeURIComponent(provider)}`
+            : 'https://api.bigisub.ng/api/v2/vtu/cable/plans/';
+
+        const response = await axios.get(url, { headers: getBigisubHeaders() });
+        const payload = response.data || {};
+        const rawList = Array.isArray(payload.data)
+            ? payload.data
+            : (Array.isArray(payload.plans) ? payload.plans : []);
+
+        const plans = rawList
+            .map((item, idx) => {
+                const basePrice = Number(item.amount ?? item.price ?? 0);
+                if (!basePrice || basePrice <= 0) return null;
+                const cableName = String(item.cable_name || item.cable_type || provider || 'cable').toLowerCase();
+                return {
+                    id: String(item.id ?? `${cableName}-${idx + 1}`),
+                    provider: cableName,
+                    name: String(item.product_name || item.name || item.variation_code || 'Cable Plan'),
+                    variationCode: String(item.variation_code || ''),
+                    basePrice,
+                    profit: CABLE_PROFIT_MARGIN,
+                    price: Number((basePrice + CABLE_PROFIT_MARGIN).toFixed(2))
+                };
+            })
+            .filter(Boolean);
+
+        return res.json({ success: true, plans });
+    } catch (err) {
+        console.error('Cable plans error:', err.message, err.response?.data || '');
+        return res.status(500).json({ success: false, message: 'Could not load Cable TV plans.' });
+    }
+});
+
+// Verify smartcard / IUC number before purchase
+app.post('/api/verify-smartcard', async (req, res) => {
+    const { provider, cardNo } = req.body || {};
+    const cleanProvider = String(provider || '').trim().toLowerCase();
+    const cleanCardNo = String(cardNo || '').trim();
+
+    if (!VALID_CABLE_PROVIDERS.includes(cleanProvider)) {
+        return res.status(400).json({ success: false, message: 'Please select a valid Cable TV provider.' });
+    }
+    if (!cleanCardNo || cleanCardNo.length < 8) {
+        return res.status(400).json({ success: false, message: 'Enter a valid Smartcard / IUC number (at least 8 characters).' });
+    }
+
+    try {
+        const response = await axios.post(
+            'https://api.bigisub.ng/api/v2/vtu/cable/verify/',
+            {
+                cable_name: cleanProvider,
+                card_no: cleanCardNo
+            },
+            { headers: getBigisubHeaders() }
+        );
+
+        const body = response.data || {};
+        const info = body.data || body;
+        const customerName = String(info.customer_name || info.Customer || info.name || '').trim();
+
+        if (body.success === false || info.valid === false || !customerName) {
+            return res.status(400).json({
+                success: false,
+                message: body.message || 'Smartcard / IUC number could not be verified.'
+            });
+        }
+
+        return res.json({
+            success: true,
+            customerName,
+            currentBouquet: String(info.current_bouquet || info.bouquet || 'Active / Standard'),
+            cardNumber: String(info.card_number || cleanCardNo),
+            provider: cleanProvider
+        });
+    } catch (err) {
+        console.error('Smartcard verify error:', err.message, err.response?.data || '');
+        const apiMsg = err.response?.data?.message;
+        return res.status(400).json({
+            success: false,
+            message: apiMsg || 'Unable to verify smartcard number right now.'
+        });
+    }
+});
+                      // Purchase Cable TV subscription (charges basePrice + ₦100 profit margin)
+app.post('/api/buy-cable', async (req, res) => {
+    const targetPhone = getRequestPhone(req);
+    if (!targetPhone) {
+        return res.json({ success: false, message: 'Please log in first.' });
+    }
+
+    const { provider, cardNo, phone, customerName, baseAmount, planName, pin } = req.body || {};
+    const cleanProvider = String(provider || '').trim().toLowerCase();
+    const cleanCardNo = String(cardNo || '').trim();
+    const cleanRecipientPhone = String(phone || targetPhone).trim();
+    const cleanCustomerName = String(customerName || '').trim();
+    const cleanPin = String(pin || '').trim();
+    const basePrice = Number(baseAmount);
+
+    if (!VALID_CABLE_PROVIDERS.includes(cleanProvider)) {
+        return res.json({ success: false, message: 'Invalid Cable TV provider selected.' });
+    }
+    if (!cleanCardNo || cleanCardNo.length < 8) {
+        return res.json({ success: false, message: 'Valid Smartcard / IUC number is required.' });
+    }
+    if (!cleanCustomerName) {
+        return res.json({ success: false, message: 'Please verify the smartcard / IUC number first.' });
+    }
+    if (!basePrice || basePrice < 500) {
+        return res.json({ success: false, message: 'Please select a valid Cable TV bouquet.' });
+    }
+
+    const totalCharge = Number((basePrice + CABLE_PROFIT_MARGIN).toFixed(2));
+    const bigisubPin = String(process.env.BIGISUB_ACCOUNT_PIN || process.env.BIGISUB_PIN || '').trim();
+
+    try {
+        const userRes = await turso.execute({
+            sql: 'SELECT * FROM users WHERE phone = ?',
+            args: [targetPhone]
+        });
+        const user = userRes.rows[0];
+
+        if (!user) {
+            return res.json({ success: false, message: 'User session not found.' });
+        }
+        if (cleanPin !== String(user.pin)) {
+            return res.json({ success: false, message: 'Incorrect transaction PIN.' });
+        }
+        if (Number(user.walletBalance || 0) < totalCharge) {
+            return res.json({ success: false, message: 'Insufficient wallet balance. Please fund your wallet.' });
+        }
+
+        const bigisubRes = await axios.post(
+            'https://api.bigisub.ng/api/v2/vtu/cable/purchase/',
+            {
+                cable_type: cleanProvider,
+                card_no: cleanCardNo,
+                phone_number: cleanRecipientPhone,
+                amount: basePrice,
+                Customer: cleanCustomerName,
+                pin: bigisubPin || cleanPin
+            },
+            { headers: getBigisubHeaders() }
+        );
+
+        const bigisubData = bigisubRes.data || {};
+        if (bigisubData.success === false) {
+            return res.json({
+                success: false,
+                message: bigisubData.message || 'Cable TV subscription failed.'
+            });
+        }
+
+        const newBalance = Number((Number(user.walletBalance || 0) - totalCharge).toFixed(2));
+        const newTotalSpent = Number((Number(user.totalSpent || 0) + totalCharge).toFixed(2));
+
+        await turso.execute({
+            sql: 'UPDATE users SET walletBalance = ?, totalSpent = ? WHERE phone = ?',
+            args: [newBalance, newTotalSpent, targetPhone]
+        });
+
+        const txData = bigisubData.data || {};
+        const ref = txData.reference || txData.transaction_id || bigisubData.reference || 'N/A';
+
+        return res.json({
+            success: true,
+            message: `${planName || cleanProvider.toUpperCase()} activated for ${cleanCustomerName} (${cleanCardNo})!`,
+            newBalance,
+            totalSpent: newTotalSpent,
+            reference: ref
+        });
+    } catch (err) {
+        console.error('Cable purchase error:', err.message, err.response?.data || '');
+        const apiMsg = err.response?.data?.message;
+        return res.json({
+            success: false,
+            message: apiMsg || 'Cable TV purchase failed. Please try again.'
+        });
+    }
+});
+           
                               // ==========================================
 // ₦5,000 SPEND VIP TELEGRAM REWARD CHECK
 // ==========================================
