@@ -8,22 +8,31 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Allowed frontend origins (QServers domain + Vercel preview)
+// Allowed frontend origins (QServers domain, Vercel preview, and Android/Capacitor/TWA webviews)
 const allowedOrigins = [
     'https://usesub.com.ng',
     'https://www.usesub.com.ng',
-    'https://usesub-omega.vercel.app'
+    'https://usesub-omega.vercel.app',
+    'http://localhost',
+    'https://localhost',
+    'capacitor://localhost'
 ];
 
-// CORS & Preflight Middleware (no external package needed)
+// CORS, PWA & App-Ready Headers Middleware
 app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && allowedOrigins.includes(origin)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
     }
     res.setHeader('Vary', 'Origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-User-Phone, X-Timestamp, X-Signature');
+
+    if (req.path === '/manifest.json' || req.path === '/sw.js') {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+    }
 
     if (req.method === 'OPTIONS') {
         return res.sendStatus(204);
@@ -85,7 +94,6 @@ function getRequestPhone(req) {
         activeUserPhone
     );
 }
-
 // Bigisub v2 Network IDs (1=MTN, 2=Glo, 3=Airtel, 4=9Mobile)
 const BIGISUB_NETWORK_IDS = {
     MTN: 1,
@@ -94,63 +102,127 @@ const BIGISUB_NETWORK_IDS = {
     '9mobile': 4
 };
 
-// Custom profit margin per purchase (between ₦50 and ₦70)
+// Custom profit margins
 const PROFIT_MARGIN = 60;
+const CABLE_PROFIT_MARGIN = 100;
+const ELECTRICITY_PROFIT_MARGIN = 100;
 
-// Replace bigisubPlanId with the exact numeric plan IDs from GET /api/v2/vtu/data/plans/
+function getBigisubHeaders() {
+    const token = String(process.env.BIGISUB_API_TOKEN || process.env.BIGISUB_TOKEN || '').trim();
+    return {
+        Authorization: `Token ${token}`,
+        'Content-Type': 'application/json'
+    };
+}
+
+// Non-disabled plans synced from Bigisub Live Catalogue across MTN, Glo, Airtel & 9mobile
 const rawPlans = [
-    { id: "mtn-1gb", network: "MTN", name: "MTN 1GB SME (7days weekly)", basePrice: 435, profit: PROFIT_MARGIN, bigisubPlanId: 207 },
+    // MTN
+    { id: "mtn-20mb-1d-135", network: "MTN", name: "MTN 20MB GIFTING (1 day)", basePrice: 25, profit: PROFIT_MARGIN, bigisubPlanId: 135 },
+    { id: "mtn-200mb-1d-social-137", network: "MTN", name: "MTN 200MB GIFTING (1 day ALL SOCIAL MED)", basePrice: 99, profit: PROFIT_MARGIN, bigisubPlanId: 137 },
+    { id: "mtn-200mb-1d-social-306", network: "MTN", name: "MTN 200MB GIFTING (1 day ALL SOCIAL MED)", basePrice: 110, profit: PROFIT_MARGIN, bigisubPlanId: 306 },
+    { id: "mtn-500mb-dt-7d-97", network: "MTN", name: "MTN 500MB DataTransfer (7days weekly)", basePrice: 355, profit: PROFIT_MARGIN, bigisubPlanId: 97 },
     { id: "mtn-500mb-sme", network: "MTN", name: "MTN 500MB SME (7-30days)", basePrice: 375, profit: PROFIT_MARGIN, bigisubPlanId: 303 },
     { id: "mtn-1gb-datatransfer-7d", network: "MTN", name: "MTN 1GB DataTransfer (7days)", basePrice: 425, profit: PROFIT_MARGIN, bigisubPlanId: 206 },
     { id: "mtn-1gb-sme-7d", network: "MTN", name: "MTN 1GB SME (7days weekly SME)", basePrice: 435, profit: PROFIT_MARGIN, bigisubPlanId: 207 },
+    { id: "mtn-1gb-sme-7d-208", network: "MTN", name: "MTN 1GB SME (7days)", basePrice: 455, profit: PROFIT_MARGIN, bigisubPlanId: 208 },
+    { id: "mtn-1gb-cg-2d-268", network: "MTN", name: "MTN 1GB CGIFTING (2days)", basePrice: 460, profit: PROFIT_MARGIN, bigisubPlanId: 268 },
+    { id: "mtn-1gb-dt-7d-167", network: "MTN", name: "MTN 1GB DataTransfer (7days weekly)", basePrice: 480, profit: PROFIT_MARGIN, bigisubPlanId: 167 },
+    { id: "mtn-500mb-gift-7d-140", network: "MTN", name: "MTN 500MB GIFTING (7days weekly)", basePrice: 485, profit: PROFIT_MARGIN, bigisubPlanId: 140 },
     { id: "mtn-1gb-gifting-1d", network: "MTN", name: "MTN 1GB GIFTING (1 day)", basePrice: 493, profit: PROFIT_MARGIN, bigisubPlanId: 161 },
+    { id: "mtn-500mb-dt-30d-165", network: "MTN", name: "MTN 500MB DataTransfer (30 Days SME)", basePrice: 495, profit: PROFIT_MARGIN, bigisubPlanId: 165 },
+    { id: "mtn-1-2gb-gift-30d-139", network: "MTN", name: "MTN 1.2GB GIFTING (30 days ALL SOCIAL)", basePrice: 495, profit: PROFIT_MARGIN, bigisubPlanId: 139 },
+    { id: "mtn-1gb-sme-7d-168", network: "MTN", name: "MTN 1GB SME (7days weekly)", basePrice: 510, profit: PROFIT_MARGIN, bigisubPlanId: 168 },
+    { id: "mtn-1gb-sme-7d-299", network: "MTN", name: "MTN 1GB SME (7days weekly)", basePrice: 530, profit: PROFIT_MARGIN, bigisubPlanId: 299 },
+    { id: "mtn-1gb-cg-30d-336", network: "MTN", name: "MTN 1GB CGIFTING (30 days)", basePrice: 550, profit: PROFIT_MARGIN, bigisubPlanId: 336 },
     { id: "mtn-1gb-sme-30d", network: "MTN", name: "MTN 1GB SME (30 Days)", basePrice: 640, profit: PROFIT_MARGIN, bigisubPlanId: 2 },
+    { id: "mtn-1-5gb-gift-2d-228", network: "MTN", name: "MTN 1.5GB GIFTING (2days)", basePrice: 640, profit: PROFIT_MARGIN, bigisubPlanId: 228 },
+    { id: "mtn-1gb-cg-30d-331", network: "MTN", name: "MTN 1GB CGIFTING (30 days)", basePrice: 640, profit: PROFIT_MARGIN, bigisubPlanId: 331 },
+    { id: "mtn-1gb-dt-30d-83", network: "MTN", name: "MTN 1GB DataTransfer (30 Days SME)", basePrice: 650, profit: PROFIT_MARGIN, bigisubPlanId: 83 },
+    { id: "mtn-1gb-sme-30d-297", network: "MTN", name: "MTN 1GB SME (30 Days)", basePrice: 670, profit: PROFIT_MARGIN, bigisubPlanId: 297 },
     { id: "mtn-1-5gb-gifting-2d", network: "MTN", name: "MTN 1.5GB GIFTING (2 days)", basePrice: 700, profit: PROFIT_MARGIN, bigisubPlanId: 162 },
     { id: "mtn-1-2gb-gifting-7d", network: "MTN", name: "MTN 1.2GB GIFTING (7days weekly)", basePrice: 820, profit: PROFIT_MARGIN, bigisubPlanId: 181 },
+    { id: "mtn-3-5gb-gift-1d-199", network: "MTN", name: "MTN 3.5GB GIFTING (Daily)", basePrice: 995, profit: PROFIT_MARGIN, bigisubPlanId: 199 },
+    { id: "mtn-3-2gb-gift-2d-266", network: "MTN", name: "MTN 3.2GB GIFTING (2 days)", basePrice: 995, profit: PROFIT_MARGIN, bigisubPlanId: 266 },
     { id: "mtn-2gb-sme-30d", network: "MTN", name: "MTN 2GB SME (30 Days)", basePrice: 1160, profit: PROFIT_MARGIN, bigisubPlanId: 3 },
+    { id: "mtn-2gb-dt-30d-84", network: "MTN", name: "MTN 2GB DataTransfer (30Days SME)", basePrice: 1180, profit: PROFIT_MARGIN, bigisubPlanId: 84 },
     { id: "mtn-4gb-gifting-2d", network: "MTN", name: "MTN 4GB GIFTING (2days)", basePrice: 1195, profit: PROFIT_MARGIN, bigisubPlanId: 210 },
+    { id: "mtn-2gb-sme-30d-300", network: "MTN", name: "MTN 2GB SME (30 Days)", basePrice: 1200, profit: PROFIT_MARGIN, bigisubPlanId: 300 },
+    { id: "mtn-4gb-gift-2d-312", network: "MTN", name: "MTN 4GB GIFTING (2days)", basePrice: 1315, profit: PROFIT_MARGIN, bigisubPlanId: 312 },
     { id: "mtn-2gb-gifting-30d", network: "MTN", name: "MTN 2GB GIFTING (30 days)", basePrice: 1495, profit: PROFIT_MARGIN, bigisubPlanId: 163 },
+    { id: "mtn-3-5gb-gift-7d-211", network: "MTN", name: "MTN 3.5GB GIFTING (7days)", basePrice: 1499, profit: PROFIT_MARGIN, bigisubPlanId: 211 },
     { id: "mtn-3gb-sme-30d", network: "MTN", name: "MTN 3GB SME (30 Days)", basePrice: 1720, profit: PROFIT_MARGIN, bigisubPlanId: 4 },
+    { id: "mtn-3gb-dt-30d-85", network: "MTN", name: "MTN 3GB DataTransfer (30Days SME)", basePrice: 1750, profit: PROFIT_MARGIN, bigisubPlanId: 85 },
+    { id: "mtn-3gb-sme-30d-301", network: "MTN", name: "MTN 3GB SME (30 Days)", basePrice: 1770, profit: PROFIT_MARGIN, bigisubPlanId: 301 },
+    { id: "mtn-2-7gb-gift-30d-143", network: "MTN", name: "MTN 2.7GB GIFTING (30 Days)", basePrice: 1985, profit: PROFIT_MARGIN, bigisubPlanId: 143 },
+    { id: "mtn-5gb-cg-30d-332", network: "MTN", name: "MTN 5GB CGIFTING (30 days)", basePrice: 2050, profit: PROFIT_MARGIN, bigisubPlanId: 332 },
+    { id: "mtn-5gb-dt-30d-86", network: "MTN", name: "MTN 5GB DataTransfer (30Days SME)", basePrice: 2100, profit: PROFIT_MARGIN, bigisubPlanId: 86 },
+    { id: "mtn-5gb-cg-30d-337", network: "MTN", name: "MTN 5GB CGIFTING (30 days)", basePrice: 2120, profit: PROFIT_MARGIN, bigisubPlanId: 337 },
     { id: "mtn-5gb-sme-30d", network: "MTN", name: "MTN 5GB SME (30 Days)", basePrice: 2200, profit: PROFIT_MARGIN, bigisubPlanId: 5 },
-    { id: "mtn-2gb", network: "MTN", name: "MTN 2GB SME (30 Days)", basePrice: 1160, profit: PROFIT_MARGIN, bigisubPlanId: 3 },
-    { id: "glo-1gb", network: "Glo", name: "Glo 1GB SME (1 day)", basePrice: 245, profit: PROFIT_MARGIN, bigisubPlanId: 258 },
-    { id: "glo-1gb-sme-1d", network: "Glo", name: "Glo 1GB SME (1 days)", basePrice: 245, profit: PROFIT_MARGIN, bigisubPlanId: 258 },
+    { id: "mtn-5gb-sme-30d-302", network: "MTN", name: "MTN 5GB SME (30 Days)", basePrice: 2220, profit: PROFIT_MARGIN, bigisubPlanId: 302 },
+    { id: "mtn-8-5gb-gift-30d-144", network: "MTN", name: "MTN 8.5GB GIFTING (30 Days)", basePrice: 2487, profit: PROFIT_MARGIN, bigisubPlanId: 144 },
+    { id: "mtn-11gb-gift-7d-169", network: "MTN", name: "MTN 11GB GIFTING (7days weekly)", basePrice: 3488, profit: PROFIT_MARGIN, bigisubPlanId: 169 },
+    { id: "mtn-7gb-gift-30d-145", network: "MTN", name: "MTN 7GB GIFTING (30 Days)", basePrice: 3500, profit: PROFIT_MARGIN, bigisubPlanId: 145 },
+    { id: "mtn-15gb-gift-7d-264", network: "MTN", name: "MTN 15GB GIFTING (7 days)", basePrice: 3990, profit: PROFIT_MARGIN, bigisubPlanId: 264 },
+    { id: "mtn-12-5gb-gift-14d-260", network: "MTN", name: "MTN 12.5GB GIFTING (14 days)", basePrice: 4450, profit: PROFIT_MARGIN, bigisubPlanId: 260 },
+    { id: "mtn-10gb-gift-30d-146", network: "MTN", name: "MTN 10GB GIFTING (30 Days)", basePrice: 4466, profit: PROFIT_MARGIN, bigisubPlanId: 146 },
+    { id: "mtn-15gb-cg-30d-333", network: "MTN", name: "MTN 15GB CGIFTING (30 days)", basePrice: 4900, profit: PROFIT_MARGIN, bigisubPlanId: 333 },
+    { id: "mtn-12-5gb-gift-30d-147", network: "MTN", name: "MTN 12.5GB GIFTING (30 Days)", basePrice: 5460, profit: PROFIT_MARGIN, bigisubPlanId: 147 },
+    { id: "mtn-18gb-gift-14d-261", network: "MTN", name: "MTN 18GB GIFTING (14 days)", basePrice: 5975, profit: PROFIT_MARGIN, bigisubPlanId: 261 },
+    { id: "mtn-16-5gb-gift-30d-148", network: "MTN", name: "MTN 16.5GB GIFTING (30 Days)", basePrice: 6460, profit: PROFIT_MARGIN, bigisubPlanId: 148 },
+    { id: "mtn-20gb-cg-30d-334", network: "MTN", name: "MTN 20GB CGIFTING (30 days)", basePrice: 6500, profit: PROFIT_MARGIN, bigisubPlanId: 334 },
+    { id: "mtn-20gb-gift-30d-149", network: "MTN", name: "MTN 20GB GIFTING (30 Days)", basePrice: 7455, profit: PROFIT_MARGIN, bigisubPlanId: 149 },
+    { id: "mtn-28gb-gift-14d-262", network: "MTN", name: "MTN 28GB GIFTING (14 days)", basePrice: 7940, profit: PROFIT_MARGIN, bigisubPlanId: 262 },
+    { id: "mtn-25gb-gift-30d-150", network: "MTN", name: "MTN 25GB GIFTING (30 Days)", basePrice: 8950, profit: PROFIT_MARGIN, bigisubPlanId: 150 },
+    { id: "mtn-40gb-gift-14d-263", network: "MTN", name: "MTN 40GB GIFTING (14 days)", basePrice: 9920, profit: PROFIT_MARGIN, bigisubPlanId: 263 },
+    { id: "mtn-36gb-gift-30d-152", network: "MTN", name: "MTN 36GB GIFTING (30 Days)", basePrice: 10940, profit: PROFIT_MARGIN, bigisubPlanId: 152 },
+
+    // Glo
+    { id: "glo-1gb", network: "Glo", name: "Glo 1GB SME (1 day)", basePrice: 245, profit: PROFIT_MARGIN, bigisubPlanId: 254 },
+    { id: "glo-1gb-sme-1d-304", network: "Glo", name: "Glo 1GB SME (1 days)", basePrice: 270, profit: PROFIT_MARGIN, bigisubPlanId: 304 },
     { id: "glo-1gb-datatransfer-1d-social", network: "Glo", name: "Glo 1GB DataTransfer (1day all social med)", basePrice: 290, profit: PROFIT_MARGIN, bigisubPlanId: 215 },
     { id: "glo-1gb-datatransfer-social", network: "Glo", name: "Glo 1GB DataTransfer (social plan)", basePrice: 300, profit: PROFIT_MARGIN, bigisubPlanId: 253 },
-    { id: "glo-1-5gb-sme-1d", network: "Glo", name: "Glo 1.5GB SME (1 day)", basePrice: 350, profit: PROFIT_MARGIN, bigisubPlanId: 360 },
+    { id: "glo-1-5gb-sme-1d", network: "Glo", name: "Glo 1.5GB SME (1 day)", basePrice: 350, profit: PROFIT_MARGIN, bigisubPlanId: 265 },
     { id: "glo-1gb-cgifting-7d", network: "Glo", name: "Glo 1GB CGIFTING (7 days)", basePrice: 375, profit: PROFIT_MARGIN, bigisubPlanId: 256 },
+    { id: "glo-1gb-cg-3d-259", network: "Glo", name: "Glo 1GB CGIFTING (3 days)", basePrice: 385, profit: PROFIT_MARGIN, bigisubPlanId: 259 },
     { id: "glo-1gb-cgifting-3d", network: "Glo", name: "Glo 1GB CGIFTING (3 days)", basePrice: 400, profit: PROFIT_MARGIN, bigisubPlanId: 257 },
+    { id: "glo-1gb-cg-7d-308", network: "Glo", name: "Glo 1GB CGIFTING (7 days)", basePrice: 415, profit: PROFIT_MARGIN, bigisubPlanId: 308 },
     { id: "glo-1-024gb-cgifting-30d", network: "Glo", name: "Glo 1.024GB CGIFTING (30 Days CG)", basePrice: 435, profit: PROFIT_MARGIN, bigisubPlanId: 29 },
+    { id: "glo-1-5gb-dt-254", network: "Glo", name: "Glo 1.5GB DataTransfer (social plan)", basePrice: 499, profit: PROFIT_MARGIN, bigisubPlanId: 254 },
     { id: "glo-2gb-cgifting-30d", network: "Glo", name: "Glo 2GB CGIFTING (30 Days CG)", basePrice: 890, profit: PROFIT_MARGIN, bigisubPlanId: 30 },
+    { id: "glo-3gb-cg-3d-282", network: "Glo", name: "Glo 3GB CGIFTING (3 days)", basePrice: 1155, profit: PROFIT_MARGIN, bigisubPlanId: 282 },
     { id: "glo-3gb-cgifting-7d", network: "Glo", name: "Glo 3GB CGIFTING (7 days)", basePrice: 1200, profit: PROFIT_MARGIN, bigisubPlanId: 283 },
-    { id: "glo-3-072gb-cgifting-30d", network: "Glo", name: "Glo 3.072GB CGIFTING (30 Days CG)", basePrice: 1335, profit: PROFIT_MARGIN, bigisubPlanId: 31 },
-    { id: "glo-5gb-datatransfer-30d", network: "Glo", name: "Glo 5GB DataTransfer (30D 2day+3night)", basePrice: 1490, profit: PROFIT_MARGIN, bigisubPlanId: 219 },
+    { id: "glo-5gb-cg-3d-284", network: "Glo", name: "Glo 5GB CGIFTING (3 days)", basePrice: 1925, profit: PROFIT_MARGIN, bigisubPlanId: 284 },
     { id: "glo-5gb-cgifting-7d", network: "Glo", name: "Glo 5GB CGIFTING (7 days)", basePrice: 1995, profit: PROFIT_MARGIN, bigisubPlanId: 285 },
+    { id: "glo-3-072gb-cgifting-30d", network: "Glo", name: "Glo 3.072GB CGIFTING (30 Days CG)", basePrice: 2225, profit: PROFIT_MARGIN, bigisubPlanId: 32 },
+
+    // Airtel
+    { id: "airtel-1gb-3d-social", network: "Airtel", name: "Airtel 1GB GIFTING (3 days social bundle)", basePrice: 303, profit: PROFIT_MARGIN, bigisubPlanId: 342 },
+    { id: "airtel-500mb-1d", network: "Airtel", name: "Airtel 500MB GIFTING (1 day)", basePrice: 356, profit: PROFIT_MARGIN, bigisubPlanId: 339 },
+    { id: "airtel-1gb-1d", network: "Airtel", name: "Airtel 1GB GIFTING (1 day)", basePrice: 505, profit: PROFIT_MARGIN, bigisubPlanId: 340 },
+    { id: "airtel-2gb-2d-a", network: "Airtel", name: "Airtel 2GB GIFTING (2 days)", basePrice: 612, profit: PROFIT_MARGIN, bigisubPlanId: 173 },
     { id: "airtel-1gb", network: "Airtel", name: "Airtel 1GB GIFTING (7days weekly)", basePrice: 801, profit: PROFIT_MARGIN, bigisubPlanId: 172 },
-    { id: "airtel-10gb", network: "Airtel", name: "Airtel 10GB SME (30 Days)", basePrice: 3450, profit: PROFIT_MARGIN, bigisubPlanId: 105 },
-    { id: "airtel-1gb-3d-social", network: "Airtel", name: "Airtel 1GB GIFTING (3 days social bundle (loan safe))", basePrice: 303, profit: PROFIT_MARGIN, bigisubPlanId: 342 },
-    { id: "airtel-500mb-1d", network: "Airtel", name: "Airtel 500MB GIFTING (1 day (loan safe))", basePrice: 356, profit: PROFIT_MARGIN, bigisubPlanId: 339 },
-    { id: "airtel-1gb-1d", network: "Airtel", name: "Airtel 1GB GIFTING (1 day (loan safe))", basePrice: 505, profit: PROFIT_MARGIN, bigisubPlanId: 340 },
-    { id: "airtel-2gb-2d-a", network: "Airtel", name: "Airtel 2GB GIFTING (2 days (loan safe))", basePrice: 612, profit: PROFIT_MARGIN, bigisubPlanId: 173 },
-    { id: "airtel-4gb-2d", network: "Airtel", name: "Airtel 4GB GIFTING (2 days (loan safe))", basePrice: 1010, profit: PROFIT_MARGIN, bigisubPlanId: 200 },
-    { id: "airtel-2gb-30d", network: "Airtel", name: "Airtel 2GB GIFTING (30Days (loan safe))", basePrice: 1503, profit: PROFIT_MARGIN, bigisubPlanId: 175 },
+    { id: "airtel-4gb-2d", network: "Airtel", name: "Airtel 4GB GIFTING (2 days)", basePrice: 1010, profit: PROFIT_MARGIN, bigisubPlanId: 200 },
+    { id: "airtel-2gb-30d", network: "Airtel", name: "Airtel 2GB GIFTING (30Days)", basePrice: 1503, profit: PROFIT_MARGIN, bigisubPlanId: 175 },
     { id: "airtel-6gb-2d", network: "Airtel", name: "Airtel 6GB GIFTING (2 days)", basePrice: 1517, profit: PROFIT_MARGIN, bigisubPlanId: 247 },
     { id: "airtel-3gb-30d", network: "Airtel", name: "Airtel 3GB GIFTING (30Days)", basePrice: 2008, profit: PROFIT_MARGIN, bigisubPlanId: 176 },
     { id: "airtel-4gb-30d", network: "Airtel", name: "Airtel 4GB GIFTING (30 Days)", basePrice: 2538, profit: PROFIT_MARGIN, bigisubPlanId: 203 },
-    { id: "airtel-10gb-30d", network: "Airtel", name: "Airtel 10GB GIFTING (30 Days (loan safe))", basePrice: 4056, profit: PROFIT_MARGIN, bigisubPlanId: 178 },
+    { id: "airtel-10gb", network: "Airtel", name: "Airtel 10GB SME (30 Days)", basePrice: 3450, profit: PROFIT_MARGIN, bigisubPlanId: 105 },
+    { id: "airtel-10gb-30d", network: "Airtel", name: "Airtel 10GB GIFTING (30 Days)", basePrice: 4056, profit: PROFIT_MARGIN, bigisubPlanId: 178 },
+
+    // 9mobile
     { id: "9mobile-250mb-7d", network: "9mobile", name: "9mobile 250MB DataTransfer (7days weekly)", basePrice: 197, profit: PROFIT_MARGIN, bigisubPlanId: 188 },
     { id: "9mobile-650mb-3d", network: "9mobile", name: "9mobile 650MB DataTransfer (3 days)", basePrice: 404, profit: PROFIT_MARGIN, bigisubPlanId: 189 },
     { id: "9mobile-2gb-30d", network: "9mobile", name: "9mobile 2GB DataTransfer (30 Days)", basePrice: 990, profit: PROFIT_MARGIN, bigisubPlanId: 190 },
     { id: "9mobile-2-3gb-30d", network: "9mobile", name: "9mobile 2.3GB DataTransfer (30 Days)", basePrice: 1190, profit: PROFIT_MARGIN, bigisubPlanId: 191 },
     { id: "9mobile-4-5gb-30d", network: "9mobile", name: "9mobile 4.5GB DataTransfer (30Days)", basePrice: 1985, profit: PROFIT_MARGIN, bigisubPlanId: 192 },
     { id: "9mobile-5-2gb-30d", network: "9mobile", name: "9mobile 5.2GB DataTransfer (30 Days)", basePrice: 2477, profit: PROFIT_MARGIN, bigisubPlanId: 193 },
-    { id: "9mobile-6-2gb-30d", network: "9mobile", name: "9mobile 6.2GB DataTransfer (30 Days)", basePrice: 2972, profit: PROFIT_MARGIN, bigisubPlanId: 194 },
-    { id: "9mobile-2gb", network: "9mobile", name: "9mobile 2GB DataTransfer (30 Days)", basePrice: 990, profit: PROFIT_MARGIN, bigisubPlanId: 190 },
+    { id: "9mobile-6-2gb-30d", network: "9mobile", name: "9mobile 6.2GB DataTransfer (30 Days)", basePrice: 2972, profit: PROFIT_MARGIN, bigisubPlanId: 194 }
 ];
 
 const localDataPlans = rawPlans.map(plan => ({
     ...plan,
-    price: plan.basePrice + plan.profit
+    price: Number((plan.basePrice + plan.profit).toFixed(2))
 }));
 
 // Helper Function: Validate Nigerian Network Prefixes (includes 0704 and normalizes 234)
@@ -171,8 +243,27 @@ function isValidNetworkPrefix(network, phone) {
     if (network === '9mobile') return mobile9Prefixes.some(p => normalizedPhone.startsWith(p));
 
     return true;
-                            }
-    // Buy Airtime via Bigisub VTU
+        }
+        // App & PWA Readiness Endpoints
+app.get('/api/health', (_req, res) => {
+    res.json({ success: true, service: 'USEsub API', status: 'ok', timestamp: new Date().toISOString() });
+});
+
+app.get('/api/app-config', (_req, res) => {
+    res.json({
+        success: true,
+        appName: 'USEsub',
+        domain: 'https://usesub.com.ng',
+        vipThreshold: VIP_SPEND_THRESHOLD,
+        margins: {
+            data: PROFIT_MARGIN,
+            cable: CABLE_PROFIT_MARGIN,
+            electricity: ELECTRICITY_PROFIT_MARGIN
+        }
+    });
+});
+
+// Buy Airtime via Bigisub VTU
 app.post('/api/buy-airtime', async (req, res) => {
     try {
         const userPhone = getRequestPhone(req);
@@ -218,7 +309,6 @@ app.post('/api/buy-airtime', async (req, res) => {
             return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
         }
 
-        const bigisubToken = String(process.env.BIGISUB_API_TOKEN || process.env.BIGISUB_TOKEN || '').trim();
         const bigisubPin = String(process.env.BIGISUB_PIN || process.env.BIGISUB_ACCOUNT_PIN || '').trim();
 
         const bigisubRes = await axios.post(
@@ -230,12 +320,7 @@ app.post('/api/buy-airtime', async (req, res) => {
                 airtime_type: 'vtu',
                 pin: bigisubPin
             },
-            {
-                headers: {
-                    'Authorization': `Token ${bigisubToken}`,
-                    'Content-Type': 'application/json'
-                }
-            }
+            { headers: getBigisubHeaders() }
         );
 
         const bigisubData = bigisubRes.data || {};
@@ -261,7 +346,8 @@ app.post('/api/buy-airtime', async (req, res) => {
         });
     } catch (err) {
         console.error('Airtime route error:', err.message, err.response?.data || '');
-        return res.status(500).json({ success: false, message: 'Error processing airtime purchase.' });
+        const apiMsg = err.response?.data?.message;
+        return res.status(500).json({ success: false, message: apiMsg || 'Error processing airtime purchase.' });
     }
 });
 
@@ -533,11 +619,24 @@ app.post('/api/buy-data', async (req, res) => {
         return res.json({ success: false, message: "Please log in first." });
     }
 
-    const { network, planId, phone, pin } = req.body || {};
+    const { network, planId, bigisubPlanId, basePrice, planName, phone, pin } = req.body || {};
     const recipientPhone = String(phone || '').trim();
     const userPin = String(pin || '').trim();
     const networkId = BIGISUB_NETWORK_IDS[network];
-    const plan = localDataPlans.find(p => p.id === planId);
+
+    let plan = localDataPlans.find(p => p.id === planId || String(p.bigisubPlanId) === String(planId));
+    if (!plan && bigisubPlanId && Number(basePrice) > 0) {
+        const cleanBase = Number(basePrice);
+        plan = {
+            id: String(planId || bigisubPlanId),
+            network,
+            name: String(planName || `${network} Data Plan`),
+            basePrice: cleanBase,
+            profit: PROFIT_MARGIN,
+            price: Number((cleanBase + PROFIT_MARGIN).toFixed(2)),
+            bigisubPlanId: Number(bigisubPlanId)
+        };
+    }
 
     if (!plan || !networkId) {
         return res.json({ success: false, message: "Invalid network or data plan selected." });
@@ -552,7 +651,6 @@ app.post('/api/buy-data', async (req, res) => {
     }
 
     const bigisubPin = String(process.env.BIGISUB_ACCOUNT_PIN || process.env.BIGISUB_PIN || userPin).trim();
-    const bigisubToken = String(process.env.BIGISUB_API_TOKEN || process.env.BIGISUB_TOKEN || '').trim();
 
     try {
         const result = await turso.execute({
@@ -582,12 +680,7 @@ app.post('/api/buy-data', async (req, res) => {
                 pin: bigisubPin,
                 ported_number: true
             },
-            {
-                headers: {
-                    'Authorization': `Token ${bigisubToken}`,
-                    'Content-Type': 'application/json'
-                }
-            }
+            { headers: getBigisubHeaders() }
         );
 
         const bigisubData = bigisubRes.data || {};
@@ -618,19 +711,11 @@ app.post('/api/buy-data', async (req, res) => {
         });
     } catch (error) {
         console.error("Bigisub data purchase error:", error.message, error.response?.data || "");
-        return res.json({ success: false, message: "Data purchase failed. Please try again." });
+        const apiMsg = error.response?.data?.message;
+        return res.json({ success: false, message: apiMsg || "Data purchase failed. Please try again." });
     }
 });
-const CABLE_PROFIT_MARGIN = 100;
-const VALID_CABLE_PROVIDERS = ['dstv', 'gotv', 'startimes', 'showmax'];
-
-function getBigisubHeaders() {
-    const token = String(process.env.BIGISUB_API_TOKEN || process.env.BIGISUB_TOKEN || '').trim();
-    return {
-        Authorization: `Token ${token}`,
-        'Content-Type': 'application/json'
-    };
-}
+            const VALID_CABLE_PROVIDERS = ['dstv', 'gotv', 'startimes', 'showmax'];
 
 // Fetch Cable TV plans from Bigisub and add ₦100 profit margin per plan
 app.get('/api/cable-plans', async (req, res) => {
@@ -722,7 +807,8 @@ app.post('/api/verify-smartcard', async (req, res) => {
         });
     }
 });
-                      // Purchase Cable TV subscription (charges basePrice + ₦100 profit margin)
+
+// Purchase Cable TV subscription (charges basePrice + ₦100 profit margin)
 app.post('/api/buy-cable', async (req, res) => {
     const targetPhone = getRequestPhone(req);
     if (!targetPhone) {
@@ -818,7 +904,8 @@ app.post('/api/buy-cable', async (req, res) => {
         });
     }
 });
-const ELECTRICITY_PROFIT_MARGIN = 100;
+
+// Electricity Distribution Companies (DisCos)
 const ELECTRICITY_PROVIDERS = [
     { code: 'aba-electric', name: 'Aba Electric (ABEDC)', minPrepaid: 500, minPostpaid: 500 },
     { code: 'abuja-electric', name: 'Abuja Electricity Distribution (AEDC)', minPrepaid: 1000, minPostpaid: 1000 },
@@ -1023,7 +1110,7 @@ app.post('/api/buy-electricity', async (req, res) => {
         });
     }
 });
-                                                 // ==========================================
+    // ==========================================
 // ₦5,000 SPEND VIP TELEGRAM REWARD CHECK
 // ==========================================
 app.get('/api/vip-reward', async (req, res) => {
@@ -1438,4 +1525,3 @@ app.post('/api/auth/session', async (req, res) => {
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
 });
-                
