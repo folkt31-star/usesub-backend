@@ -243,7 +243,7 @@ function isValidNetworkPrefix(network, phone) {
     if (network === '9mobile') return mobile9Prefixes.some(p => normalizedPhone.startsWith(p));
 
     return true;
-        }
+     }
         // App & PWA Readiness Endpoints
 app.get('/api/health', (_req, res) => {
     res.json({ success: true, service: 'USEsub API', status: 'ok', timestamp: new Date().toISOString() });
@@ -715,7 +715,7 @@ app.post('/api/buy-data', async (req, res) => {
         return res.json({ success: false, message: apiMsg || "Data purchase failed. Please try again." });
     }
 });
-            const VALID_CABLE_PROVIDERS = ['dstv', 'gotv', 'startimes', 'showmax'];
+              const VALID_CABLE_PROVIDERS = ['dstv', 'gotv', 'startimes', 'showmax'];
 
 // Fetch Cable TV plans from Bigisub and add ₦100 profit margin per plan
 app.get('/api/cable-plans', async (req, res) => {
@@ -1110,7 +1110,7 @@ app.post('/api/buy-electricity', async (req, res) => {
         });
     }
 });
-    // ==========================================
+                      // ==========================================
 // ₦5,000 SPEND VIP TELEGRAM REWARD CHECK
 // ==========================================
 app.get('/api/vip-reward', async (req, res) => {
@@ -1525,3 +1525,4 @@ app.post('/api/auth/session', async (req, res) => {
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
 });
+            
