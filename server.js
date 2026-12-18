@@ -1631,43 +1631,6 @@ app.post('/api/sms-buy', async (req, res) => {
   }
 });
 
-  try {
-    const formData = new URLSearchParams();
-    formData.append('key', apiKey);
-    formData.append('country', country);
-    formData.append('service', service);
-
-    const response = await fetch('https://api.smspool.net/purchase/sms', {
-      method: 'POST',
-      body: formData,
-    });
-    const data = await response.json();
-    return res.status(200).json(data);
-  } catch (err) {
-    return res.status(500).json({ error: 'Failed to purchase number' });
-  }
-});
-// 2. Check for incoming 6-digit OTP
-app.post('/api/sms-check', async (req, res) => {
-  const { order_id } = req.body;
-  const apiKey = process.env.SMSPOOL_API_KEY;
-
-  try {
-    const formData = new URLSearchParams();
-    formData.append('key', apiKey);
-    formData.append('orderid', order_id);
-
-    const response = await fetch('https://api.smspool.net/sms/check', {
-      method: 'POST',
-      body: formData,
-    });
-    const data = await response.json();
-    return res.status(200).json(data);
-  } catch (err) {
-    return res.status(500).json({ error: 'Failed to check SMS status' });
-  }
-});
-
 // 3. Cancel & auto-refund ONLY once if SMSPool confirms cancellation
 app.post('/api/sms-cancel', async (req, res) => {
   const { order_id } = req.body || {};
