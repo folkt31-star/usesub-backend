@@ -76,6 +76,22 @@ const VIP_SPEND_THRESHOLD = 5000;
         try { await turso.execute(`ALTER TABLE users ADD COLUMN emailVerified INTEGER DEFAULT 0`); } catch (e) {}
         try { await turso.execute(`ALTER TABLE users ADD COLUMN totalSpent REAL DEFAULT 0`); } catch (e) {}
         console.log('Connected to Turso database.');
+                await turso.execute(`
+            CREATE TABLE IF NOT EXISTS sms_orders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_id TEXT UNIQUE,
+                user_phone TEXT,
+                country TEXT,
+                service TEXT,
+                number TEXT,
+                wholesale_usd REAL,
+                charged_ngn REAL,
+                status TEXT DEFAULT 'pending',
+                sms_code TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        `);
+        
     } catch (err) {
         console.error('Error initializing Turso database:', err.message);
     }
