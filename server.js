@@ -1521,6 +1521,69 @@ app.post('/api/auth/session', async (req, res) => {
         return res.status(500).json({ success: false, message: 'Failed to restore session.' });
     }
 });
+// 1. Buy a virtual number
+app.post('/api/sms-buy', async (req, res) => {
+  const { country, service } = req.body;
+  const apiKey = process.env.SMSPOOL_API_KEY;
+  if (!apiKey) return res.status(500).json({ error: 'Missing SMSPOOL_API_KEY' });
+
+  try {
+    const formData = new URLSearchParams();
+    formData.append('key', apiKey);
+    formData.append('country', country);
+    formData.append('service', service);
+
+    const response = await fetch('https://api.smspool.net/purchase/sms', {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await response.json();
+    return res.status(200).json(data);
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to purchase number' });
+  }
+});
+// 2. Check for incoming 6-digit OTP
+app.post('/api/sms-check', async (req, res) => {
+  const { order_id } = req.body;
+  const apiKey = process.env.SMSPOOL_API_KEY;
+
+  try {
+    const formData = new URLSearchParams();
+    formData.append('key', apiKey);
+    formData.append('orderid', order_id);
+
+    const response = await fetch('https://api.smspool.net/sms/check', {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await response.json();
+    return res.status(200).json(data);
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to check SMS status' });
+  }
+});
+
+// 3. Cancel & refund if no OTP arrives
+app.post('/api/sms-cancel', async (req, res) => {
+  const { order_id } = req.body;
+  const apiKey = process.env.SMSPOOL_API_KEY;
+
+  try {
+    const formData = new URLSearchParams();
+    formData.append('key', apiKey);
+    formData.append('orderid', order_id);
+
+    const response = await fetch('https://api.smspool.net/sms/cancel', {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await response.json();
+    return res.status(200).json(data);
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to cancel order' });
+  }
+});
 
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
