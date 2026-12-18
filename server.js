@@ -1537,11 +1537,99 @@ app.post('/api/auth/session', async (req, res) => {
         return res.status(500).json({ success: false, message: 'Failed to restore session.' });
     }
 });
-// 1. Buy a virtual number
+// SMSPool pricing config (override anytime in Render Environment Variables)
+const SMS_MARKUP_PERCENT = 0.30; // +30% markup
+const SMS_FX_RATE_NGN = Number(process.env.SMS_FX_RATE_NGN || 1500);
+
+// 1. Check live price, add +30%, deduct wallet, buy number
 app.post('/api/sms-buy', async (req, res) => {
-  const { country, service } = req.body;
+  const userPhone = getRequestPhone(req);
+  const { country, service } = req.body || {};
   const apiKey = process.env.SMSPOOL_API_KEY;
-  if (!apiKey) return res.status(500).json({ error: 'Missing SMSPOOL_API_KEY' });
+
+  if (!apiKey) return res.status(500).json({ success: false, message: 'Missing SMSPOOL_API_KEY' });
+  if (!userPhone || !country || !service) {
+    return res.status(400).json({ success: false, message: 'Please log in and select a country and service.' });
+  }
+
+  try {
+    // A. Look up live price from SMSPool
+    const priceForm = new URLSearchParams({ key: apiKey, country, service });
+    const priceRes = await fetch('https://api.smspool.net/request/price', { method: 'POST', body: priceForm });
+    const priceData = await priceRes.json();
+    const wholesaleUsd = Number(priceData.price || priceData.high_price || 0);
+
+    if (!wholesaleUsd || wholesaleUsd <= 0) {
+      return res.status(400).json({ success: false, message: 'Service currently out of stock or unavailable.' });
+    }
+
+    // B. Calculate retail NGN price with +30% markup (rounded up to nearest ₦50)
+    const rawNgn = wholesaleUsd * SMS_FX_RATE_NGN * (1 + SMS_MARKUP_PERCENT);
+    const chargedNgn = Math.ceil(rawNgn / 50) * 50;
+
+    // C. Check user wallet balance in Turso
+    const userResult = await turso.execute({
+      sql: 'SELECT walletBalance FROM users WHERE phone = ?',
+      args: [userPhone]
+    });
+    const user = userResult.rows[0];
+    if (!user) return res.status(404).json({ success: false, message: 'User account not found.' });
+
+    const balance = Number(user.walletBalance || 0);
+    if (balance < chargedNgn) {
+      return res.status(400).json({
+        success: false,
+        message: `Insufficient balance. Need ₦${chargedNgn.toLocaleString()}, you have ₦${balance.toLocaleString()}.`
+      });
+    }
+
+    // D. Deduct wallet BEFORE calling SMSPool
+    await turso.execute({
+      sql: 'UPDATE users SET walletBalance = walletBalance - ? WHERE phone = ?',
+      args: [chargedNgn, userPhone]
+    });
+
+    // E. Purchase the virtual number (with max_price protection)
+    const buyForm = new URLSearchParams({
+      key: apiKey,
+      country,
+      service,
+      max_price: String(wholesaleUsd)
+    });
+    const buyRes = await fetch('https://api.smspool.net/purchase/sms', { method: 'POST', body: buyForm });
+    const data = await buyRes.json();
+
+    // F. If SMSPool failed, refund user immediately
+    if (Number(data.success) !== 1 || !data.order_id) {
+      await turso.execute({
+        sql: 'UPDATE users SET walletBalance = walletBalance + ? WHERE phone = ?',
+        args: [chargedNgn, userPhone]
+      });
+      return res.status(400).json({
+        success: false,
+        message: data.message || 'Number unavailable right now. Your wallet was refunded.'
+      });
+    }
+
+    // G. Save order in Turso
+    await turso.execute({
+      sql: `INSERT INTO sms_orders (order_id, user_phone, country, service, number, wholesale_usd, charged_ngn, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
+      args: [data.order_id, userPhone, String(country), String(service), String(data.number || ''), wholesaleUsd, chargedNgn]
+    });
+
+    return res.status(200).json({
+      success: 1,
+      order_id: data.order_id,
+      number: data.number,
+      expires_in: data.expires_in,
+      charged_ngn: chargedNgn
+    });
+  } catch (err) {
+    console.error('SMS buy error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to purchase number.' });
+  }
+});
 
   try {
     const formData = new URLSearchParams();
