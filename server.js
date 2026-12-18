@@ -1668,24 +1668,42 @@ app.post('/api/sms-check', async (req, res) => {
   }
 });
 
-// 3. Cancel & refund if no OTP arrives
+// 3. Cancel & auto-refund ONLY once if SMSPool confirms cancellation
 app.post('/api/sms-cancel', async (req, res) => {
-  const { order_id } = req.body;
+  const { order_id } = req.body || {};
   const apiKey = process.env.SMSPOOL_API_KEY;
+  if (!order_id) return res.status(400).json({ success: 0, message: 'Missing order_id' });
 
   try {
-    const formData = new URLSearchParams();
-    formData.append('key', apiKey);
-    formData.append('orderid', order_id);
-
-    const response = await fetch('https://api.smspool.net/sms/cancel', {
-      method: 'POST',
-      body: formData,
+    const orderRes = await turso.execute({
+      sql: 'SELECT * FROM sms_orders WHERE order_id = ?',
+      args: [order_id]
     });
+    const order = orderRes.rows[0];
+    if (!order) return res.status(404).json({ success: 0, message: 'Order not found.' });
+    if (order.status === 'refunded') {
+      return res.status(200).json({ success: 1, message: 'Order already refunded.' });
+    }
+
+    const formData = new URLSearchParams({ key: apiKey, orderid: order_id });
+    const response = await fetch('https://api.smspool.net/sms/cancel', { method: 'POST', body: formData });
     const data = await response.json();
+
+    if (Number(data.success) === 1) {
+      await turso.execute({
+        sql: "UPDATE sms_orders SET status = 'refunded' WHERE order_id = ? AND status != 'refunded'",
+        args: [order_id]
+      });
+      await turso.execute({
+        sql: 'UPDATE users SET walletBalance = walletBalance + ? WHERE phone = ?',
+        args: [Number(order.charged_ngn), order.user_phone]
+      });
+    }
+
     return res.status(200).json(data);
   } catch (err) {
-    return res.status(500).json({ error: 'Failed to cancel order' });
+    console.error('SMS cancel error:', err.message);
+    return res.status(500).json({ success: 0, message: 'Failed to cancel order.' });
   }
 });
 
