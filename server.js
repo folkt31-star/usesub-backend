@@ -1538,10 +1538,10 @@ app.post('/api/auth/session', async (req, res) => {
     }
 });
 // SMSPool pricing config (override anytime in Render Environment Variables)
-const SMS_MARKUP_PERCENT = 0.30; // +30% markup
+const SMS_MARKUP_PERCENT = 0.50; // +50% markup
 const SMS_FX_RATE_NGN = Number(process.env.SMS_FX_RATE_NGN || 1500);
 
-// 1. Check live price, add +30%, deduct wallet, buy number
+// 1. Check live price, add +50%, deduct wallet, buy number
 app.post('/api/sms-buy', async (req, res) => {
   const userPhone = getRequestPhone(req);
   const { country, service } = req.body || {};
@@ -1563,7 +1563,7 @@ app.post('/api/sms-buy', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Service currently out of stock or unavailable.' });
     }
 
-    // B. Calculate retail NGN price with +30% markup (rounded up to nearest ₦50)
+    // B. Calculate retail NGN price with +50% markup (rounded up to nearest ₦50)
     const rawNgn = wholesaleUsd * SMS_FX_RATE_NGN * (1 + SMS_MARKUP_PERCENT);
     const chargedNgn = Math.ceil(rawNgn / 50) * 50;
 
