@@ -1670,6 +1670,74 @@ app.post('/api/sms-cancel', async (req, res) => {
   }
 });
 
+let smsCatalogCache = { countries: null, services: null, expiresAt: 0 };
+
+app.get('/api/sms-catalog', async (req, res) => {
+  const apiKey = process.env.SMSPOOL_API_KEY;
+  if (!apiKey) return res.status(500).json({ success: false, message: 'Missing SMSPOOL_API_KEY' });
+
+  try {
+    const now = Date.now();
+    if (!smsCatalogCache.countries || !smsCatalogCache.services || now > smsCatalogCache.expiresAt) {
+      const [cRes, sRes] = await Promise.all([
+        fetch(`https://api.smspool.net/country/retrieve_all?key=${encodeURIComponent(apiKey)}`),
+        fetch(`https://api.smspool.net/service/retrieve_all?key=${encodeURIComponent(apiKey)}`)
+      ]);
+      smsCatalogCache = {
+        countries: await cRes.json(),
+        services: await sRes.json(),
+        expiresAt: now + 60 * 60 * 1000
+      };
+    }
+    return res.json({
+      success: true,
+      countries: smsCatalogCache.countries,
+      services: smsCatalogCache.services
+    });
+  } catch (err) {
+    console.error('SMS catalog error:', err.message);
+    return res.status(500).json({ success: false, message: 'Failed to load SMS catalog.' });
+  }
+});
+
+app.post('/api/sms-quote', async (req, res) => {
+  const { country, service, pool } = req.body || {};
+  const apiKey = process.env.SMSPOOL_API_KEY;
+  if (!apiKey || !country || !service) {
+    return res.status(400).json({ success: false, available: false, message: 'Country and service are required.' });
+  }
+
+  try {
+    const params = new URLSearchParams({
+      key: apiKey,
+      country: String(country),
+      service: String(service)
+    });
+    if (pool) params.set('pool', String(pool));
+
+    const r = await fetch('https://api.smspool.net/request/price', { method: 'POST', body: params });
+    const d = await r.json();
+    const wholesaleUsd = Number(d?.price ?? d?.high_price ?? 0);
+    if (!Number.isFinite(wholesaleUsd) || wholesaleUsd <= 0) {
+      return res.json({ success: false, available: false, message: 'Currently unavailable for this selection.' });
+    }
+
+    const fxRate = Number(process.env.SMS_FX_RATE_NGN || SMS_FX_RATE_NGN || 1550);
+    const rawNgn = wholesaleUsd * fxRate * (1 + SMS_MARKUP_PERCENT);
+    const retailNgn = Math.ceil(rawNgn / 50) * 50;
+
+    return res.json({
+      success: true,
+      available: true,
+      retail_ngn: retailNgn,
+      wholesale_usd: wholesaleUsd
+    });
+  } catch (err) {
+    console.error('SMS quote error:', err.message);
+    return res.status(500).json({ success: false, available: false, message: 'Could not check price.' });
+  }
+});
+
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
 });
