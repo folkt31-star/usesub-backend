@@ -1,14 +1,13 @@
 const express = require('express');
 const path = require('path');
 const crypto = require('crypto');
-const axios = require('axios'); // For making secure API calls to Bigisub, Flutterwave & Resend
+const axios = require('axios');
 const { createClient } = require('@libsql/client');
 require('dotenv').config();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Allowed frontend origins (QServers domain, Vercel preview, and Android/Capacitor/TWA webviews)
 const allowedOrigins = [
     'https://usesub.com.ng',
     'https://www.usesub.com.ng',
@@ -18,7 +17,6 @@ const allowedOrigins = [
     'capacitor://localhost'
 ];
 
-// CORS, PWA & App-Ready Headers Middleware
 app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && allowedOrigins.includes(origin)) {
@@ -40,7 +38,6 @@ app.use((req, res, next) => {
     next();
 });
 
-// Middleware (preserve rawBody for HMAC webhook signature verification)
 app.use(express.json({
     verify: (req, _res, buf) => {
         req.rawBody = buf ? buf.toString('utf8') : '';
@@ -48,7 +45,6 @@ app.use(express.json({
 }));
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Initialize Turso Cloud Database
 const turso = createClient({
     url: process.env.TURSO_DATABASE_URL,
     authToken: process.env.TURSO_AUTH_TOKEN,
@@ -71,12 +67,11 @@ const VIP_SPEND_THRESHOLD = 5000;
                 verificationCode TEXT
             )
         `);
-        // Safely add new auth & reward columns without breaking existing users or balances
         try { await turso.execute(`ALTER TABLE users ADD COLUMN googleId TEXT`); } catch (e) {}
         try { await turso.execute(`ALTER TABLE users ADD COLUMN emailVerified INTEGER DEFAULT 0`); } catch (e) {}
         try { await turso.execute(`ALTER TABLE users ADD COLUMN totalSpent REAL DEFAULT 0`); } catch (e) {}
-        console.log('Connected to Turso database.');
-                await turso.execute(`
+
+        await turso.execute(`
             CREATE TABLE IF NOT EXISTS sms_orders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 order_id TEXT UNIQUE,
@@ -91,16 +86,15 @@ const VIP_SPEND_THRESHOLD = 5000;
                 created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         `);
-        
+        try { await turso.execute(`ALTER TABLE sms_orders ADD COLUMN sms_code TEXT`); } catch (e) {}
+        console.log('Connected to Turso database.');
     } catch (err) {
         console.error('Error initializing Turso database:', err.message);
     }
 })();
 
-// Fallback session tracking for single-user testing
 let activeUserPhone = null;
 
-// Helper to resolve logged-in user's phone from userPhone/phone, query, header, or fallback session
 function getRequestPhone(req) {
     return (
         (req.body && req.body.userPhone) ||
@@ -110,7 +104,7 @@ function getRequestPhone(req) {
         activeUserPhone
     );
 }
-// Bigisub v2 Network IDs (1=MTN, 2=Glo, 3=Airtel, 4=9Mobile)
+
 const BIGISUB_NETWORK_IDS = {
     MTN: 1,
     Glo: 2,
@@ -118,7 +112,6 @@ const BIGISUB_NETWORK_IDS = {
     '9mobile': 4
 };
 
-// Custom profit margins
 const PROFIT_MARGIN = 60;
 const CABLE_PROFIT_MARGIN = 100;
 const ELECTRICITY_PROFIT_MARGIN = 100;
@@ -130,8 +123,6 @@ function getBigisubHeaders() {
         'Content-Type': 'application/json'
     };
 }
-
-// Non-disabled plans synced from Bigisub Live Catalogue across MTN, Glo, Airtel & 9mobile
 const rawPlans = [
     // MTN
     { id: "mtn-20mb-1d-135", network: "MTN", name: "MTN 20MB GIFTING (1 day)", basePrice: 25, profit: PROFIT_MARGIN, bigisubPlanId: 135 },
@@ -241,7 +232,6 @@ const localDataPlans = rawPlans.map(plan => ({
     price: Number((plan.basePrice + plan.profit).toFixed(2))
 }));
 
-// Helper Function: Validate Nigerian Network Prefixes (includes 0704 and normalizes 234)
 function isValidNetworkPrefix(network, phone) {
     const digits = String(phone || '').replace(/\D/g, '');
     const normalizedPhone = digits.startsWith('234') && digits.length >= 13
@@ -259,58 +249,31 @@ function isValidNetworkPrefix(network, phone) {
     if (network === '9mobile') return mobile9Prefixes.some(p => normalizedPhone.startsWith(p));
 
     return true;
-     }
-        // App & PWA Readiness Endpoints
+}
+
 app.get('/api/health', (_req, res) => {
     res.json({ success: true, service: 'USEsub API', status: 'ok', timestamp: new Date().toISOString() });
 });
 
-app.get('/api/app-config', (_req, res) => {
-    res.json({
-        success: true,
-        appName: 'USEsub',
-        domain: 'https://usesub.com.ng',
-        vipThreshold: VIP_SPEND_THRESHOLD,
-        margins: {
-            data: PROFIT_MARGIN,
-            cable: CABLE_PROFIT_MARGIN,
-            electricity: ELECTRICITY_PROFIT_MARGIN
-        }
-    });
-});
-
-// Buy Airtime via Bigisub VTU
 app.post('/api/buy-airtime', async (req, res) => {
+    const userPhone = getRequestPhone(req);
+    const { network, phone, amount } = req.body || {};
+    const networkKey = String(network || '').trim();
+    const networkId = BIGISUB_NETWORK_IDS[networkKey];
+    const cleanRecipient = String(phone || '').trim();
+    const numericAmount = Number(amount);
+
+    if (!userPhone) {
+        return res.status(400).json({ success: false, message: 'Please log in first.' });
+    }
+    if (!networkId || !cleanRecipient || cleanRecipient.length < 10 || !numericAmount || numericAmount < 50) {
+        return res.status(400).json({ success: false, message: 'Select a valid network, phone number, and amount (min ₦50).' });
+    }
+    if (!isValidNetworkPrefix(networkKey, cleanRecipient)) {
+        return res.status(400).json({ success: false, message: `Invalid phone number prefix for ${networkKey}.` });
+    }
+
     try {
-        const userPhone = getRequestPhone(req);
-        const { recipientPhone, network, amount } = req.body || {};
-        const numericAmount = Number(amount);
-        const cleanRecipient = String(recipientPhone || '').trim();
-        const normalizedNetwork = String(network || '').trim();
-        const networkKey = Object.keys(BIGISUB_NETWORK_IDS).find(
-            (k) => k.toUpperCase() === normalizedNetwork.toUpperCase()
-        );
-        const networkId = networkKey ? BIGISUB_NETWORK_IDS[networkKey] : null;
-
-        if (!userPhone || !cleanRecipient || !networkId || !numericAmount || numericAmount < 50) {
-            return res.status(400).json({ success: false, message: 'Invalid airtime request details.' });
-        }
-
-        const prefixNetworkMap = {
-            MTN: 'MTN',
-            GLO: 'Glo',
-            AIRTEL: 'Airtel',
-            '9MOBILE': '9mobile'
-        };
-        const prefixCheckNetwork = prefixNetworkMap[networkKey.toUpperCase()];
-
-        if (!isValidNetworkPrefix(prefixCheckNetwork, cleanRecipient)) {
-            return res.status(400).json({
-                success: false,
-                message: `The number ${cleanRecipient} does not match ${networkKey}. Please check the network and try again.`
-            });
-        }
-
         const userRes = await turso.execute({
             sql: 'SELECT * FROM users WHERE phone = ?',
             args: [userPhone]
@@ -320,7 +283,6 @@ app.post('/api/buy-airtime', async (req, res) => {
         if (!row) {
             return res.status(400).json({ success: false, message: 'User session not found.' });
         }
-
         if (Number(row.walletBalance || 0) < numericAmount) {
             return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
         }
@@ -366,8 +328,6 @@ app.post('/api/buy-airtime', async (req, res) => {
         return res.status(500).json({ success: false, message: apiMsg || 'Error processing airtime purchase.' });
     }
 });
-
-// Get current user from database
 app.get('/api/user', async (req, res) => {
     const targetPhone = getRequestPhone(req);
     if (!targetPhone) {
@@ -400,7 +360,6 @@ app.get('/api/user', async (req, res) => {
     }
 });
 
-// Step 1: Register User (Saves to Turso & generates OTP)
 app.post('/api/register', async (req, res) => {
     const { name, phone, email, pin } = req.body || {};
     const cleanPhone = String(phone || '').trim();
@@ -424,12 +383,11 @@ app.post('/api/register', async (req, res) => {
                 sql: 'UPDATE users SET name = ?, pin = ?, verificationCode = ? WHERE phone = ?',
                 args: [name || "User", cleanPin, verificationCode, cleanPhone]
             });
-            console.log(`[OTP RESENT] Verification code for ${cleanPhone} is: ${verificationCode}`);
             return res.json({
                 success: true,
                 requiresVerification: true,
                 phone: cleanPhone,
-                message: `Verification code sent! (Check Render server logs for code: ${verificationCode})`
+                message: "Verification code sent!"
             });
         }
 
@@ -437,12 +395,11 @@ app.post('/api/register', async (req, res) => {
             sql: 'INSERT INTO users (name, phone, email, pin, walletBalance, isVerified, verificationCode) VALUES (?, ?, ?, ?, 0, 0, ?)',
             args: [name || "User", cleanPhone, email || "", cleanPin, verificationCode]
         });
-        console.log(`[OTP SENT] Verification code for ${cleanPhone} is: ${verificationCode}`);
         return res.json({
             success: true,
             requiresVerification: true,
             phone: cleanPhone,
-            message: `Verification code sent! (Check Render server logs for code: ${verificationCode})`
+            message: "Verification code sent!"
         });
     } catch (err) {
         console.error('Register error:', err.message);
@@ -450,7 +407,6 @@ app.post('/api/register', async (req, res) => {
     }
 });
 
-// Step 2: Verify Phone Number with OTP Code
 app.post('/api/verify-otp', async (req, res) => {
     const cleanPhone = String((req.body && req.body.phone) || '').trim();
     const cleanCode = String((req.body && req.body.code) || '').trim();
@@ -465,7 +421,6 @@ app.post('/api/verify-otp', async (req, res) => {
         if (!user) {
             return res.json({ success: false, message: "User not found." });
         }
-
         if (String(user.verificationCode) !== cleanCode) {
             return res.json({ success: false, message: "Invalid verification code." });
         }
@@ -491,12 +446,10 @@ app.post('/api/verify-otp', async (req, res) => {
     }
 });
 
-// Endpoint for frontend to fetch plans (includes profit in price)
 app.get('/api/data-plans', (req, res) => {
     res.json({ success: true, plans: localDataPlans });
 });
 
-// Endpoint to fund wallet manually (or test)
 app.post('/api/fund-wallet', async (req, res) => {
     const targetPhone = getRequestPhone(req);
     if (!targetPhone) {
@@ -504,7 +457,6 @@ app.post('/api/fund-wallet', async (req, res) => {
     }
 
     const addAmount = parseFloat(req.body && req.body.amount);
-
     if (!addAmount || addAmount <= 0) {
         return res.json({ success: false, message: "Enter a valid funding amount." });
     }
@@ -515,13 +467,11 @@ app.post('/api/fund-wallet', async (req, res) => {
             args: [targetPhone]
         });
         const row = result.rows[0];
-
         if (!row) {
             return res.json({ success: false, message: "User session not found." });
         }
 
         const newBalance = Number((Number(row.walletBalance || 0) + addAmount).toFixed(2));
-
         await turso.execute({
             sql: 'UPDATE users SET walletBalance = ? WHERE phone = ?',
             args: [newBalance, targetPhone]
@@ -538,7 +488,6 @@ app.post('/api/fund-wallet', async (req, res) => {
     }
 });
 
-// Flutterwave Webhook Endpoint for Automated Card/Bank Funding
 app.post('/api/flw-webhook', async (req, res) => {
     const event = req.body;
     if (event && event.event === 'charge.completed' && event.data && event.data.status === 'successful') {
@@ -559,7 +508,6 @@ app.post('/api/flw-webhook', async (req, res) => {
                         sql: 'UPDATE users SET walletBalance = ? WHERE id = ?',
                         args: [newBalance, user.id]
                     });
-                    console.log(`[FLUTTERWAVE FUNDING SUCCESS] Credited ₦${amountPaid} to user ${user.phone}`);
                 }
             } catch (err) {
                 console.error('[FLUTTERWAVE WEBHOOK DB ERROR]', err.message);
@@ -569,7 +517,6 @@ app.post('/api/flw-webhook', async (req, res) => {
     res.sendStatus(200);
 });
 
-// Verify Flutterwave payment on backend before crediting user wallet
 app.post('/api/verify-flw-payment', async (req, res) => {
     const targetPhone = getRequestPhone(req);
     const { transaction_id } = req.body || {};
@@ -603,7 +550,6 @@ app.post('/api/verify-flw-payment', async (req, res) => {
                 args: [targetPhone]
             });
             const row = result.rows[0];
-
             if (!row) {
                 return res.json({ success: false, message: "User account not found." });
             }
@@ -628,7 +574,6 @@ app.post('/api/verify-flw-payment', async (req, res) => {
     }
 });
 
-// Endpoint to process data purchase via Bigisub API & Turso balance update
 app.post('/api/buy-data', async (req, res) => {
     const targetPhone = getRequestPhone(req);
     if (!targetPhone) {
@@ -657,11 +602,9 @@ app.post('/api/buy-data', async (req, res) => {
     if (!plan || !networkId) {
         return res.json({ success: false, message: "Invalid network or data plan selected." });
     }
-
     if (!recipientPhone || recipientPhone.length < 10) {
         return res.json({ success: false, message: "Please enter a valid recipient phone number." });
     }
-
     if (!isValidNetworkPrefix(network, recipientPhone)) {
         return res.json({ success: false, message: `Invalid phone number prefix for ${network}. Please check the number.` });
     }
@@ -675,14 +618,8 @@ app.post('/api/buy-data', async (req, res) => {
         });
         const user = result.rows[0];
 
-        if (!user) {
-            return res.json({ success: false, message: "User session not found." });
-        }
-
-        if (userPin !== String(user.pin)) {
-            return res.json({ success: false, message: "Incorrect transaction PIN." });
-        }
-
+        if (!user) return res.json({ success: false, message: "User session not found." });
+        if (userPin !== String(user.pin)) return res.json({ success: false, message: "Incorrect transaction PIN." });
         if (Number(user.walletBalance || 0) < plan.price) {
             return res.json({ success: false, message: "Insufficient wallet balance. Please fund your wallet." });
         }
@@ -701,10 +638,7 @@ app.post('/api/buy-data', async (req, res) => {
 
         const bigisubData = bigisubRes.data || {};
         if (bigisubData.success === false) {
-            return res.json({
-                success: false,
-                message: bigisubData.message || "Bigisub data delivery failed."
-            });
+            return res.json({ success: false, message: bigisubData.message || "Bigisub data delivery failed." });
         }
 
         const newBalance = Number((Number(user.walletBalance || 0) - plan.price).toFixed(2));
@@ -716,12 +650,10 @@ app.post('/api/buy-data', async (req, res) => {
         });
 
         const ref = bigisubData.reference || bigisubData.transaction_id || 'N/A';
-        console.log(`[BIGISUB API SUCCESS] Ref: ${ref} | Phone: ${recipientPhone} | Plan: ${plan.name}`);
-
         return res.json({
             success: true,
             message: `${plan.name} sent to ${recipientPhone}!`,
-            newBalance: newBalance,
+            newBalance,
             totalSpent: newTotalSpent,
             reference: ref
         });
@@ -731,9 +663,8 @@ app.post('/api/buy-data', async (req, res) => {
         return res.json({ success: false, message: apiMsg || "Data purchase failed. Please try again." });
     }
 });
-              const VALID_CABLE_PROVIDERS = ['dstv', 'gotv', 'startimes', 'showmax'];
+const VALID_CABLE_PROVIDERS = ['dstv', 'gotv', 'startimes', 'showmax'];
 
-// Fetch Cable TV plans from Bigisub and add ₦100 profit margin per plan
 app.get('/api/cable-plans', async (req, res) => {
     const rawProvider = String((req.query && req.query.provider) || '').trim().toLowerCase();
     const provider = VALID_CABLE_PROVIDERS.includes(rawProvider) ? rawProvider : '';
@@ -773,7 +704,6 @@ app.get('/api/cable-plans', async (req, res) => {
     }
 });
 
-// Verify smartcard / IUC number before purchase
 app.post('/api/verify-smartcard', async (req, res) => {
     const { provider, cardNo } = req.body || {};
     const cleanProvider = String(provider || '').trim().toLowerCase();
@@ -789,22 +719,15 @@ app.post('/api/verify-smartcard', async (req, res) => {
     try {
         const response = await axios.post(
             'https://api.bigisub.ng/api/v2/vtu/cable/verify/',
-            {
-                cable_name: cleanProvider,
-                card_no: cleanCardNo
-            },
+            { cable_name: cleanProvider, card_no: cleanCardNo },
             { headers: getBigisubHeaders() }
         );
-
         const body = response.data || {};
         const info = body.data || body;
         const customerName = String(info.customer_name || info.Customer || info.name || '').trim();
 
         if (body.success === false || info.valid === false || !customerName) {
-            return res.status(400).json({
-                success: false,
-                message: body.message || 'Smartcard / IUC number could not be verified.'
-            });
+            return res.status(400).json({ success: false, message: body.message || 'Smartcard / IUC number could not be verified.' });
         }
 
         return res.json({
@@ -816,20 +739,13 @@ app.post('/api/verify-smartcard', async (req, res) => {
         });
     } catch (err) {
         console.error('Smartcard verify error:', err.message, err.response?.data || '');
-        const apiMsg = err.response?.data?.message;
-        return res.status(400).json({
-            success: false,
-            message: apiMsg || 'Unable to verify smartcard number right now.'
-        });
+        return res.status(400).json({ success: false, message: err.response?.data?.message || 'Unable to verify smartcard number right now.' });
     }
 });
 
-// Purchase Cable TV subscription (charges basePrice + ₦100 profit margin)
 app.post('/api/buy-cable', async (req, res) => {
     const targetPhone = getRequestPhone(req);
-    if (!targetPhone) {
-        return res.json({ success: false, message: 'Please log in first.' });
-    }
+    if (!targetPhone) return res.json({ success: false, message: 'Please log in first.' });
 
     const { provider, cardNo, phone, customerName, baseAmount, planName, pin } = req.body || {};
     const cleanProvider = String(provider || '').trim().toLowerCase();
@@ -839,38 +755,19 @@ app.post('/api/buy-cable', async (req, res) => {
     const cleanPin = String(pin || '').trim();
     const basePrice = Number(baseAmount);
 
-    if (!VALID_CABLE_PROVIDERS.includes(cleanProvider)) {
-        return res.json({ success: false, message: 'Invalid Cable TV provider selected.' });
-    }
-    if (!cleanCardNo || cleanCardNo.length < 8) {
-        return res.json({ success: false, message: 'Valid Smartcard / IUC number is required.' });
-    }
-    if (!cleanCustomerName) {
-        return res.json({ success: false, message: 'Please verify the smartcard / IUC number first.' });
-    }
-    if (!basePrice || basePrice < 500) {
-        return res.json({ success: false, message: 'Please select a valid Cable TV bouquet.' });
+    if (!VALID_CABLE_PROVIDERS.includes(cleanProvider) || !cleanCardNo || cleanCardNo.length < 8 || !cleanCustomerName || !basePrice || basePrice < 500) {
+        return res.json({ success: false, message: 'Please complete Cable TV details and verify smartcard.' });
     }
 
     const totalCharge = Number((basePrice + CABLE_PROFIT_MARGIN).toFixed(2));
     const bigisubPin = String(process.env.BIGISUB_ACCOUNT_PIN || process.env.BIGISUB_PIN || '').trim();
 
     try {
-        const userRes = await turso.execute({
-            sql: 'SELECT * FROM users WHERE phone = ?',
-            args: [targetPhone]
-        });
+        const userRes = await turso.execute({ sql: 'SELECT * FROM users WHERE phone = ?', args: [targetPhone] });
         const user = userRes.rows[0];
-
-        if (!user) {
-            return res.json({ success: false, message: 'User session not found.' });
-        }
-        if (cleanPin !== String(user.pin)) {
-            return res.json({ success: false, message: 'Incorrect transaction PIN.' });
-        }
-        if (Number(user.walletBalance || 0) < totalCharge) {
-            return res.json({ success: false, message: 'Insufficient wallet balance. Please fund your wallet.' });
-        }
+        if (!user) return res.json({ success: false, message: 'User session not found.' });
+        if (cleanPin !== String(user.pin)) return res.json({ success: false, message: 'Incorrect transaction PIN.' });
+        if (Number(user.walletBalance || 0) < totalCharge) return res.json({ success: false, message: 'Insufficient wallet balance.' });
 
         const bigisubRes = await axios.post(
             'https://api.bigisub.ng/api/v2/vtu/cable/purchase/',
@@ -884,18 +781,13 @@ app.post('/api/buy-cable', async (req, res) => {
             },
             { headers: getBigisubHeaders() }
         );
-
         const bigisubData = bigisubRes.data || {};
         if (bigisubData.success === false) {
-            return res.json({
-                success: false,
-                message: bigisubData.message || 'Cable TV subscription failed.'
-            });
+            return res.json({ success: false, message: bigisubData.message || 'Cable TV subscription failed.' });
         }
 
         const newBalance = Number((Number(user.walletBalance || 0) - totalCharge).toFixed(2));
         const newTotalSpent = Number((Number(user.totalSpent || 0) + totalCharge).toFixed(2));
-
         await turso.execute({
             sql: 'UPDATE users SET walletBalance = ?, totalSpent = ? WHERE phone = ?',
             args: [newBalance, newTotalSpent, targetPhone]
@@ -913,15 +805,10 @@ app.post('/api/buy-cable', async (req, res) => {
         });
     } catch (err) {
         console.error('Cable purchase error:', err.message, err.response?.data || '');
-        const apiMsg = err.response?.data?.message;
-        return res.json({
-            success: false,
-            message: apiMsg || 'Cable TV purchase failed. Please try again.'
-        });
+        return res.json({ success: false, message: err.response?.data?.message || 'Cable TV purchase failed.' });
     }
 });
 
-// Electricity Distribution Companies (DisCos)
 const ELECTRICITY_PROVIDERS = [
     { code: 'aba-electric', name: 'Aba Electric (ABEDC)', minPrepaid: 500, minPostpaid: 500 },
     { code: 'abuja-electric', name: 'Abuja Electricity Distribution (AEDC)', minPrepaid: 1000, minPostpaid: 1000 },
@@ -937,17 +824,12 @@ const ELECTRICITY_PROVIDERS = [
     { code: 'yola-electric', name: 'Yola Electric Disco (YEDC)', minPrepaid: 500, minPostpaid: 500 }
 ];
 
-// Fetch live electricity providers (with fallback to known DisCos)
 app.get('/api/electricity-providers', async (_req, res) => {
     try {
-        const response = await axios.get(
-            'https://api.bigisub.ng/api/v2/bills/electricity/providers/',
-            { headers: getBigisubHeaders() }
-        );
+        const response = await axios.get('https://api.bigisub.ng/api/v2/bills/electricity/providers/', { headers: getBigisubHeaders() });
         const rawList = response.data && response.data.data && Array.isArray(response.data.data.providers)
             ? response.data.data.providers
             : (Array.isArray(response.data && response.data.data) ? response.data.data : []);
-
         if (rawList.length > 0) {
             const providers = rawList.map(p => ({
                 code: String(p.code || '').trim(),
@@ -960,49 +842,31 @@ app.get('/api/electricity-providers', async (_req, res) => {
     } catch (err) {
         console.warn('Electricity providers fallback:', err.message);
     }
-
     return res.json({ success: true, providers: ELECTRICITY_PROVIDERS });
 });
 
-// Verify electricity meter before payment
 app.post('/api/verify-meter', async (req, res) => {
     const { company, meterNo, meterType } = req.body || {};
     const cleanCompany = String(company || '').trim().toLowerCase();
     const cleanMeterNo = String(meterNo || '').trim();
     const cleanMeterType = String(meterType || 'prepaid').trim().toLowerCase();
 
-    if (!cleanCompany) {
-        return res.status(400).json({ success: false, message: 'Please select an electricity provider.' });
-    }
-    if (!cleanMeterNo || cleanMeterNo.length < 6) {
-        return res.status(400).json({ success: false, message: 'Please enter a valid meter number.' });
-    }
-    if (!['prepaid', 'postpaid'].includes(cleanMeterType)) {
-        return res.status(400).json({ success: false, message: 'Meter type must be prepaid or postpaid.' });
+    if (!cleanCompany || !cleanMeterNo || cleanMeterNo.length < 6 || !['prepaid', 'postpaid'].includes(cleanMeterType)) {
+        return res.status(400).json({ success: false, message: 'Complete provider, meter type, and meter number.' });
     }
 
     try {
         const response = await axios.post(
             'https://api.bigisub.ng/api/v2/bills/electricity/verify/',
-            {
-                company: cleanCompany,
-                meter_no: cleanMeterNo,
-                meter_type: cleanMeterType
-            },
+            { company: cleanCompany, meter_no: cleanMeterNo, meter_type: cleanMeterType },
             { headers: getBigisubHeaders() }
         );
-
         const body = response.data || {};
         const info = body.data || body;
         const customerName = String(info.customer_name || info.Customer_name || info.name || '').trim();
-
         if (body.success === false || !customerName) {
-            return res.status(400).json({
-                success: false,
-                message: body.message || 'Meter number could not be verified.'
-            });
+            return res.status(400).json({ success: false, message: body.message || 'Meter number could not be verified.' });
         }
-
         return res.json({
             success: true,
             customerName,
@@ -1013,20 +877,13 @@ app.post('/api/verify-meter', async (req, res) => {
         });
     } catch (err) {
         console.error('Meter verify error:', err.message, err.response?.data || '');
-        const apiMsg = err.response?.data?.message;
-        return res.status(400).json({
-            success: false,
-            message: apiMsg || 'Unable to verify meter number right now.'
-        });
+        return res.status(400).json({ success: false, message: err.response?.data?.message || 'Unable to verify meter number.' });
     }
 });
 
-// Pay electricity bill & retrieve prepaid token
 app.post('/api/buy-electricity', async (req, res) => {
     const targetPhone = getRequestPhone(req);
-    if (!targetPhone) {
-        return res.json({ success: false, message: 'Please log in first.' });
-    }
+    if (!targetPhone) return res.json({ success: false, message: 'Please log in first.' });
 
     const { company, meterNo, meterType, phone, amount, customerName, customerAddress, pin } = req.body || {};
     const cleanCompany = String(company || '').trim().toLowerCase();
@@ -1038,35 +895,19 @@ app.post('/api/buy-electricity', async (req, res) => {
     const cleanPin = String(pin || '').trim();
     const billAmount = Number(amount);
 
-    if (!cleanCompany || !cleanMeterNo || !['prepaid', 'postpaid'].includes(cleanMeterType)) {
-        return res.json({ success: false, message: 'Please complete provider, meter type, and meter number.' });
-    }
-    if (!cleanCustomerName) {
-        return res.json({ success: false, message: 'Please verify the meter number first.' });
-    }
-    if (!billAmount || billAmount < 500) {
-        return res.json({ success: false, message: 'Enter a valid electricity amount (minimum ₦500).' });
+    if (!cleanCompany || !cleanMeterNo || !['prepaid', 'postpaid'].includes(cleanMeterType) || !cleanCustomerName || !billAmount || billAmount < 500) {
+        return res.json({ success: false, message: 'Complete electricity details and verify meter first.' });
     }
 
     const totalCharge = Number((billAmount + ELECTRICITY_PROFIT_MARGIN).toFixed(2));
     const bigisubPin = String(process.env.BIGISUB_ACCOUNT_PIN || process.env.BIGISUB_PIN || '').trim();
 
     try {
-        const userRes = await turso.execute({
-            sql: 'SELECT * FROM users WHERE phone = ?',
-            args: [targetPhone]
-        });
+        const userRes = await turso.execute({ sql: 'SELECT * FROM users WHERE phone = ?', args: [targetPhone] });
         const user = userRes.rows[0];
-
-        if (!user) {
-            return res.json({ success: false, message: 'User session not found.' });
-        }
-        if (cleanPin !== String(user.pin)) {
-            return res.json({ success: false, message: 'Incorrect transaction PIN.' });
-        }
-        if (Number(user.walletBalance || 0) < totalCharge) {
-            return res.json({ success: false, message: 'Insufficient wallet balance. Please fund your wallet.' });
-        }
+        if (!user) return res.json({ success: false, message: 'User session not found.' });
+        if (cleanPin !== String(user.pin)) return res.json({ success: false, message: 'Incorrect transaction PIN.' });
+        if (Number(user.walletBalance || 0) < totalCharge) return res.json({ success: false, message: 'Insufficient wallet balance.' });
 
         const payload = {
             company: cleanCompany,
@@ -1077,73 +918,44 @@ app.post('/api/buy-electricity', async (req, res) => {
             Customer_name: cleanCustomerName,
             pin: bigisubPin || cleanPin
         };
-        if (cleanCustomerAddress) {
-            payload.Customer_address = cleanCustomerAddress;
-        }
+        if (cleanCustomerAddress) payload.Customer_address = cleanCustomerAddress;
 
-        const bigisubRes = await axios.post(
-            'https://api.bigisub.ng/api/v2/bills/electricity/pay/',
-            payload,
-            { headers: getBigisubHeaders() }
-        );
-
+        const bigisubRes = await axios.post('https://api.bigisub.ng/api/v2/bills/electricity/pay/', payload, { headers: getBigisubHeaders() });
         const bigisubData = bigisubRes.data || {};
         if (bigisubData.success === false) {
-            return res.json({
-                success: false,
-                message: bigisubData.message || 'Electricity bill payment failed.'
-            });
+            return res.json({ success: false, message: bigisubData.message || 'Electricity bill payment failed.' });
         }
 
         const newBalance = Number((Number(user.walletBalance || 0) - totalCharge).toFixed(2));
         const newTotalSpent = Number((Number(user.totalSpent || 0) + totalCharge).toFixed(2));
-
         await turso.execute({
             sql: 'UPDATE users SET walletBalance = ?, totalSpent = ? WHERE phone = ?',
             args: [newBalance, newTotalSpent, targetPhone]
         });
 
         const txData = bigisubData.data || {};
-        const token = txData.token || bigisubData.token || null;
-        const units = txData.units || bigisubData.units || null;
-        const ref = txData.reference || txData.transaction_id || bigisubData.reference || 'N/A';
-
         return res.json({
             success: true,
             message: `Electricity payment successful for ${cleanCustomerName} (${cleanMeterNo})!`,
-            token,
-            units,
+            token: txData.token || bigisubData.token || null,
+            units: txData.units || bigisubData.units || null,
             newBalance,
             totalSpent: newTotalSpent,
-            reference: ref
+            reference: txData.reference || txData.transaction_id || bigisubData.reference || 'N/A'
         });
     } catch (err) {
         console.error('Electricity payment error:', err.message, err.response?.data || '');
-        const apiMsg = err.response?.data?.message;
-        return res.json({
-            success: false,
-            message: apiMsg || 'Electricity payment failed. Please try again.'
-        });
+        return res.json({ success: false, message: err.response?.data?.message || 'Electricity payment failed.' });
     }
 });
-                      // ==========================================
-// ₦5,000 SPEND VIP TELEGRAM REWARD CHECK
-// ==========================================
 app.get('/api/vip-reward', async (req, res) => {
     const targetPhone = getRequestPhone(req);
-    if (!targetPhone) {
-        return res.json({ success: false, message: 'Please log in first.' });
-    }
+    if (!targetPhone) return res.json({ success: false, message: 'Please log in first.' });
 
     try {
-        const result = await turso.execute({
-            sql: 'SELECT totalSpent FROM users WHERE phone = ?',
-            args: [targetPhone]
-        });
+        const result = await turso.execute({ sql: 'SELECT totalSpent FROM users WHERE phone = ?', args: [targetPhone] });
         const row = result.rows[0];
-        if (!row) {
-            return res.json({ success: false, message: 'User session not found.' });
-        }
+        if (!row) return res.json({ success: false, message: 'User session not found.' });
 
         const spent = Number(row.totalSpent || 0);
         const unlocked = spent >= VIP_SPEND_THRESHOLD;
@@ -1157,9 +969,7 @@ app.get('/api/vip-reward', async (req, res) => {
             threshold: VIP_SPEND_THRESHOLD,
             remaining,
             inviteLink: unlocked ? inviteLink : null,
-            message: unlocked
-                ? 'VIP Telegram reward unlocked!'
-                : `Spend ₦${remaining.toLocaleString()} more to unlock the VIP Telegram channel.`
+            message: unlocked ? 'VIP Telegram reward unlocked!' : `Spend ₦${remaining.toLocaleString()} more to unlock the VIP Telegram channel.`
         });
     } catch (err) {
         console.error('VIP reward check error:', err.message);
@@ -1167,9 +977,6 @@ app.get('/api/vip-reward', async (req, res) => {
     }
 });
 
-// ==========================================
-// BIGISUB WEBHOOK (HMAC-SHA256 + IDEMPOTENCY)
-// ==========================================
 app.post('/api/bigisub-webhook', (req, res) => {
     try {
         const secret = String(process.env.BIGISUB_WEBHOOK_SECRET || '').trim();
@@ -1179,10 +986,7 @@ app.post('/api/bigisub-webhook', (req, res) => {
         if (secret && signature) {
             const payloadStr = req.rawBody || JSON.stringify(req.body || {});
             const signedPayload = timestamp ? `${timestamp}.${payloadStr}` : payloadStr;
-            const expectedHex = crypto
-                .createHmac('sha256', secret)
-                .update(signedPayload)
-                .digest('hex');
+            const expectedHex = crypto.createHmac('sha256', secret).update(signedPayload).digest('hex');
 
             const sigBuf = Buffer.from(signature, 'utf8');
             const expBuf = Buffer.from(expectedHex, 'utf8');
@@ -1193,14 +997,9 @@ app.post('/api/bigisub-webhook', (req, res) => {
 
         const body = req.body || {};
         const ref = String(body.reference || body.transaction_id || body.id || '').trim();
-        if (ref && processedWebhookRefs.has(ref)) {
-            return res.status(200).json({ success: true, duplicate: true });
-        }
-        if (ref) {
-            processedWebhookRefs.add(ref);
-        }
+        if (ref && processedWebhookRefs.has(ref)) return res.status(200).json({ success: true, duplicate: true });
+        if (ref) processedWebhookRefs.add(ref);
 
-        console.log('[BIGISUB WEBHOOK RECEIVED]', { ref: ref || 'N/A', status: body.status || 'unknown' });
         return res.status(200).json({ success: true });
     } catch (err) {
         console.error('Bigisub webhook error:', err.message);
@@ -1208,21 +1007,12 @@ app.post('/api/bigisub-webhook', (req, res) => {
     }
 });
 
-// ==========================================
-// AUTH FLOW: GOOGLE, RESEND OTP & LOGIN
-// ==========================================
-
-// 1. Google Sign-In / Sign-Up Authorization
 app.post('/api/auth/google', async (req, res) => {
     const { credential } = req.body || {};
-    if (!credential) {
-        return res.status(400).json({ success: false, message: 'Missing Google credential token.' });
-    }
+    if (!credential) return res.status(400).json({ success: false, message: 'Missing Google credential token.' });
 
     try {
-        const googleRes = await axios.get(
-            `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`
-        );
+        const googleRes = await axios.get(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`);
         const payload = googleRes.data;
 
         if (process.env.GOOGLE_CLIENT_ID && payload.aud !== process.env.GOOGLE_CLIENT_ID.trim()) {
@@ -1244,33 +1034,19 @@ app.post('/api/auth/google', async (req, res) => {
                 sql: 'INSERT INTO users (name, email, googleId, walletBalance, isVerified, emailVerified) VALUES (?, ?, ?, 0, 1, 1)',
                 args: [name, email, googleId]
             });
-            const newRes = await turso.execute({
-                sql: 'SELECT * FROM users WHERE LOWER(email) = ?',
-                args: [email]
-            });
+            const newRes = await turso.execute({ sql: 'SELECT * FROM users WHERE LOWER(email) = ?', args: [email] });
             user = newRes.rows[0];
         } else if (!user.googleId) {
-            await turso.execute({
-                sql: 'UPDATE users SET googleId = ?, emailVerified = 1 WHERE id = ?',
-                args: [googleId, user.id]
-            });
+            await turso.execute({ sql: 'UPDATE users SET googleId = ?, emailVerified = 1 WHERE id = ?', args: [googleId, user.id] });
         }
 
-        if (user && user.phone) {
-            activeUserPhone = user.phone;
-        }
-
+        if (user && user.phone) activeUserPhone = user.phone;
         const needsPhoneSetup = !user.phone || !user.pin;
+
         return res.json({
             success: true,
             needsPhoneSetup,
-            user: {
-                id: user.id,
-                name: user.name,
-                email: user.email,
-                phone: user.phone || null,
-                walletBalance: Number(user.walletBalance || 0)
-            }
+            user: { id: user.id, name: user.name, email: user.email, phone: user.phone || null, walletBalance: Number(user.walletBalance || 0) }
         });
     } catch (err) {
         console.error('Google auth error:', err.message, err.response?.data || '');
@@ -1278,22 +1054,15 @@ app.post('/api/auth/google', async (req, res) => {
     }
 });
 
-// 2. Send Email Verification OTP via Resend API
 app.post('/api/auth/email/send-otp', async (req, res) => {
     const email = String((req.body && req.body.email) || '').trim().toLowerCase();
     const name = String((req.body && req.body.name) || '').trim();
-
-    if (!email || !email.includes('@')) {
-        return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
-    }
+    if (!email || !email.includes('@')) return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
 
     const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
 
     try {
-        const existingRes = await turso.execute({
-            sql: 'SELECT * FROM users WHERE LOWER(email) = ?',
-            args: [email]
-        });
+        const existingRes = await turso.execute({ sql: 'SELECT * FROM users WHERE LOWER(email) = ?', args: [email] });
         const existingUser = existingRes.rows[0];
 
         if (existingUser) {
@@ -1312,11 +1081,7 @@ app.post('/api/auth/email/send-otp', async (req, res) => {
         const fromEmail = String(process.env.RESEND_FROM_EMAIL || 'noreply@usesub.com.ng').trim();
 
         if (!resendKey) {
-            console.log(`[RESEND NOT SET - DEV OTP] Code for ${email}: ${otpCode}`);
-            return res.json({
-                success: true,
-                message: 'Verification code generated (set RESEND_API_KEY in Render to deliver live emails).'
-            });
+            return res.json({ success: true, message: 'Verification code generated (set RESEND_API_KEY in Render to deliver live emails).' });
         }
 
         await axios.post(
@@ -1325,72 +1090,38 @@ app.post('/api/auth/email/send-otp', async (req, res) => {
                 from: fromEmail,
                 to: [email],
                 subject: 'Your USEsub Verification Code',
-                html: `<div style="font-family:sans-serif;padding:20px;">
-                         <h2>Verify Your USEsub Email</h2>
-                         <p>Your 6-digit verification code is:</p>
-                         <h1 style="letter-spacing:4px;color:#16a34a;">${otpCode}</h1>
-                         <p>Enter this code on USEsub to continue setting up your VTU account.</p>
-                       </div>`
+                html: `<div style="font-family:sans-serif;padding:20px;"><h2>Verify Your USEsub Email</h2><p>Your 6-digit verification code is:</p><h1 style="letter-spacing:4px;color:#16a34a;">${otpCode}</h1></div>`
             },
-            {
-                headers: {
-                    Authorization: `Bearer ${resendKey}`,
-                    'Content-Type': 'application/json'
-                }
-            }
+            { headers: { Authorization: `Bearer ${resendKey}`, 'Content-Type': 'application/json' } }
         );
 
-        return res.json({
-            success: true,
-            message: `Verification code sent directly to ${email}!`
-        });
+        return res.json({ success: true, message: `Verification code sent directly to ${email}!` });
     } catch (err) {
         console.error('Resend email OTP error:', err.message, err.response?.data || '');
         return res.status(500).json({ success: false, message: 'Failed to send verification email.' });
     }
 });
 
-// 3. Verify Email OTP Code
 app.post('/api/auth/email/verify-otp', async (req, res) => {
     const email = String((req.body && req.body.email) || '').trim().toLowerCase();
     const code = String((req.body && req.body.code) || '').trim();
-
-    if (!email || !code) {
-        return res.status(400).json({ success: false, message: 'Email and verification code are required.' });
-    }
+    if (!email || !code) return res.status(400).json({ success: false, message: 'Email and verification code are required.' });
 
     try {
-        const result = await turso.execute({
-            sql: 'SELECT * FROM users WHERE LOWER(email) = ?',
-            args: [email]
-        });
+        const result = await turso.execute({ sql: 'SELECT * FROM users WHERE LOWER(email) = ?', args: [email] });
         const user = result.rows[0];
-
         if (!user || String(user.verificationCode) !== code) {
             return res.status(400).json({ success: false, message: 'Invalid verification code.' });
         }
 
-        await turso.execute({
-            sql: 'UPDATE users SET emailVerified = 1, verificationCode = NULL WHERE id = ?',
-            args: [user.id]
-        });
+        await turso.execute({ sql: 'UPDATE users SET emailVerified = 1, verificationCode = NULL WHERE id = ?', args: [user.id] });
+        if (user.phone) activeUserPhone = user.phone;
 
-        if (user.phone) {
-            activeUserPhone = user.phone;
-        }
-
-        const needsPhoneSetup = !user.phone || !user.pin;
         return res.json({
             success: true,
-            needsPhoneSetup,
+            needsPhoneSetup: !user.phone || !user.pin,
             message: 'Email verified successfully!',
-            user: {
-                id: user.id,
-                name: user.name,
-                email: user.email,
-                phone: user.phone || null,
-                walletBalance: Number(user.walletBalance || 0)
-            }
+            user: { id: user.id, name: user.name, email: user.email, phone: user.phone || null, walletBalance: Number(user.walletBalance || 0) }
         });
     } catch (err) {
         console.error('Verify email OTP error:', err.message);
@@ -1398,12 +1129,10 @@ app.post('/api/auth/email/verify-otp', async (req, res) => {
     }
 });
 
-// 4. Complete Phone Number & 4-Digit PIN Setup (After Google or Email Verification)
 app.post('/api/auth/complete-phone', async (req, res) => {
     const email = String((req.body && req.body.email) || '').trim().toLowerCase();
     const cleanPhone = String((req.body && req.body.phone) || '').trim();
     const cleanPin = String((req.body && req.body.pin) || '').trim();
-
     if (!email || cleanPhone.length < 10 || cleanPin.length < 4) {
         return res.status(400).json({ success: false, message: 'Enter a valid email, phone number, and 4-digit PIN.' });
     }
@@ -1413,36 +1142,18 @@ app.post('/api/auth/complete-phone', async (req, res) => {
             sql: 'SELECT * FROM users WHERE phone = ? AND (email IS NULL OR LOWER(email) != ?)',
             args: [cleanPhone, email]
         });
-        if (phoneCheck.rows[0]) {
-            return res.status(400).json({ success: false, message: 'This phone number is already linked to another account.' });
-        }
+        if (phoneCheck.rows[0]) return res.status(400).json({ success: false, message: 'This phone number is already linked to another account.' });
 
-        await turso.execute({
-            sql: 'UPDATE users SET phone = ?, pin = ?, isVerified = 1 WHERE LOWER(email) = ?',
-            args: [cleanPhone, cleanPin, email]
-        });
-
-        const updatedRes = await turso.execute({
-            sql: 'SELECT * FROM users WHERE LOWER(email) = ?',
-            args: [email]
-        });
+        await turso.execute({ sql: 'UPDATE users SET phone = ?, pin = ?, isVerified = 1 WHERE LOWER(email) = ?', args: [cleanPhone, cleanPin, email] });
+        const updatedRes = await turso.execute({ sql: 'SELECT * FROM users WHERE LOWER(email) = ?', args: [email] });
         const user = updatedRes.rows[0];
-
-        if (!user) {
-            return res.status(404).json({ success: false, message: 'Account not found. Please sign up first.' });
-        }
+        if (!user) return res.status(404).json({ success: false, message: 'Account not found. Please sign up first.' });
 
         activeUserPhone = cleanPhone;
         return res.json({
             success: true,
             message: 'Account registration completed!',
-            user: {
-                id: user.id,
-                name: user.name,
-                email: user.email,
-                phone: user.phone,
-                walletBalance: Number(user.walletBalance || 0)
-            }
+            user: { id: user.id, name: user.name, email: user.email, phone: user.phone, walletBalance: Number(user.walletBalance || 0) }
         });
     } catch (err) {
         console.error('Complete phone setup error:', err.message);
@@ -1450,45 +1161,23 @@ app.post('/api/auth/complete-phone', async (req, res) => {
     }
 });
 
-// 5. Easy Returning User Login (Email or Phone + 4-Digit PIN)
 app.post('/api/auth/login', async (req, res) => {
     const identifier = String((req.body && req.body.identifier) || '').trim().toLowerCase();
     const cleanPin = String((req.body && req.body.pin) || '').trim();
-
-    if (!identifier || !cleanPin) {
-        return res.status(400).json({ success: false, message: 'Enter your email or phone number and PIN.' });
-    }
+    if (!identifier || !cleanPin) return res.status(400).json({ success: false, message: 'Enter your email or phone number and PIN.' });
 
     try {
-        const result = await turso.execute({
-            sql: 'SELECT * FROM users WHERE LOWER(email) = ? OR phone = ?',
-            args: [identifier, identifier]
-        });
+        const result = await turso.execute({ sql: 'SELECT * FROM users WHERE LOWER(email) = ? OR phone = ?', args: [identifier, identifier] });
         const user = result.rows[0];
+        if (!user) return res.status(404).json({ success: false, message: 'Account not found. Please sign up first.' });
+        if (String(user.pin) !== cleanPin) return res.status(401).json({ success: false, message: 'Incorrect PIN. Please try again.' });
 
-        if (!user) {
-            return res.status(404).json({ success: false, message: 'Account not found. Please sign up first.' });
-        }
-
-        if (String(user.pin) !== cleanPin) {
-            return res.status(401).json({ success: false, message: 'Incorrect PIN. Please try again.' });
-        }
-
-        if (user.phone) {
-            activeUserPhone = user.phone;
-        }
-
+        if (user.phone) activeUserPhone = user.phone;
         return res.json({
             success: true,
             needsPhoneSetup: !user.phone,
             message: 'Welcome back!',
-            user: {
-                id: user.id,
-                name: user.name,
-                email: user.email,
-                phone: user.phone || null,
-                walletBalance: Number(user.walletBalance || 0)
-            }
+            user: { id: user.id, name: user.name, email: user.email, phone: user.phone || null, walletBalance: Number(user.walletBalance || 0) }
         });
     } catch (err) {
         console.error('Login error:', err.message);
@@ -1496,14 +1185,10 @@ app.post('/api/auth/login', async (req, res) => {
     }
 });
 
-// 6. Recognize Returning User Session (Auto-sync profile & wallet balance)
 app.post('/api/auth/session', async (req, res) => {
     const email = String((req.body && req.body.email) || '').trim().toLowerCase();
     const phone = String((req.body && req.body.phone) || '').trim();
-
-    if (!email && !phone) {
-        return res.status(400).json({ success: false, message: 'No session identifier provided.' });
-    }
+    if (!email && !phone) return res.status(400).json({ success: false, message: 'No session identifier provided.' });
 
     try {
         const result = await turso.execute({
@@ -1511,15 +1196,9 @@ app.post('/api/auth/session', async (req, res) => {
             args: [email, phone]
         });
         const user = result.rows[0];
+        if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
 
-        if (!user) {
-            return res.status(404).json({ success: false, message: 'User not found.' });
-        }
-
-        if (user.phone) {
-            activeUserPhone = user.phone;
-        }
-
+        if (user.phone) activeUserPhone = user.phone;
         return res.json({
             success: true,
             needsPhoneSetup: !user.phone || !user.pin,
@@ -1537,208 +1216,234 @@ app.post('/api/auth/session', async (req, res) => {
         return res.status(500).json({ success: false, message: 'Failed to restore session.' });
     }
 });
-// SMSPool pricing config (override anytime in Render Environment Variables)
-const SMS_MARKUP_PERCENT = 0.50; // +50% markup
-const SMS_FX_RATE_NGN = Number(process.env.SMS_FX_RATE_NGN || 1500);
+// SMSPool pricing config (200% markup = 3x wholesale NGN cost, rounded up to nearest ₦50)
+const SMS_MARKUP_PERCENT = Number(process.env.SMS_MARKUP_PERCENT ?? 2.0);
+const SMS_FX_RATE_NGN = Number(process.env.SMS_FX_RATE_NGN || 1550);
 
-// 1. Check live price, add +50%, deduct wallet, buy number
-app.post('/api/sms-buy', async (req, res) => {
-  const userPhone = getRequestPhone(req);
-  const { country, service } = req.body || {};
-  const apiKey = process.env.SMSPOOL_API_KEY;
-
-  if (!apiKey) return res.status(500).json({ success: false, message: 'Missing SMSPOOL_API_KEY' });
-  if (!userPhone || !country || !service) {
-    return res.status(400).json({ success: false, message: 'Please log in and select a country and service.' });
-  }
-
-  try {
-    // A. Look up live price from SMSPool
-    const priceForm = new URLSearchParams({ key: apiKey, country, service });
-    const priceRes = await fetch('https://api.smspool.net/request/price', { method: 'POST', body: priceForm });
-    const priceData = await priceRes.json();
-    const wholesaleUsd = Number(priceData.price || priceData.high_price || 0);
-
-    if (!wholesaleUsd || wholesaleUsd <= 0) {
-      return res.status(400).json({ success: false, message: 'Service currently out of stock or unavailable.' });
-    }
-
-    // B. Calculate retail NGN price with +50% markup (rounded up to nearest ₦50)
-    const rawNgn = wholesaleUsd * SMS_FX_RATE_NGN * (1 + SMS_MARKUP_PERCENT);
-    const chargedNgn = Math.ceil(rawNgn / 50) * 50;
-
-    // C. Check user wallet balance in Turso
-    const userResult = await turso.execute({
-      sql: 'SELECT walletBalance FROM users WHERE phone = ?',
-      args: [userPhone]
-    });
-    const user = userResult.rows[0];
-    if (!user) return res.status(404).json({ success: false, message: 'User account not found.' });
-
-    const balance = Number(user.walletBalance || 0);
-    if (balance < chargedNgn) {
-      return res.status(400).json({
-        success: false,
-        message: `Insufficient balance. Need ₦${chargedNgn.toLocaleString()}, you have ₦${balance.toLocaleString()}.`
-      });
-    }
-
-    // D. Deduct wallet BEFORE calling SMSPool
-    await turso.execute({
-      sql: 'UPDATE users SET walletBalance = walletBalance - ? WHERE phone = ?',
-      args: [chargedNgn, userPhone]
-    });
-
-    // E. Purchase the virtual number (with max_price protection)
-    const buyForm = new URLSearchParams({
-      key: apiKey,
-      country,
-      service,
-      max_price: String(wholesaleUsd)
-    });
-    const buyRes = await fetch('https://api.smspool.net/purchase/sms', { method: 'POST', body: buyForm });
-    const data = await buyRes.json();
-
-    // F. If SMSPool failed, refund user immediately
-    if (Number(data.success) !== 1 || !data.order_id) {
-      await turso.execute({
-        sql: 'UPDATE users SET walletBalance = walletBalance + ? WHERE phone = ?',
-        args: [chargedNgn, userPhone]
-      });
-      return res.status(400).json({
-        success: false,
-        message: data.message || 'Number unavailable right now. Your wallet was refunded.'
-      });
-    }
-
-    // G. Save order in Turso
-    await turso.execute({
-      sql: `INSERT INTO sms_orders (order_id, user_phone, country, service, number, wholesale_usd, charged_ngn, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
-      args: [data.order_id, userPhone, String(country), String(service), String(data.number || ''), wholesaleUsd, chargedNgn]
-    });
-
-    return res.status(200).json({
-      success: 1,
-      order_id: data.order_id,
-      number: data.number,
-      expires_in: data.expires_in,
-      charged_ngn: chargedNgn
-    });
-  } catch (err) {
-    console.error('SMS buy error:', err.message);
-    return res.status(500).json({ success: false, message: 'Failed to purchase number.' });
-  }
-});
-
-// 3. Cancel & auto-refund ONLY once if SMSPool confirms cancellation
-app.post('/api/sms-cancel', async (req, res) => {
-  const { order_id } = req.body || {};
-  const apiKey = process.env.SMSPOOL_API_KEY;
-  if (!order_id) return res.status(400).json({ success: 0, message: 'Missing order_id' });
-
-  try {
-    const orderRes = await turso.execute({
-      sql: 'SELECT * FROM sms_orders WHERE order_id = ?',
-      args: [order_id]
-    });
-    const order = orderRes.rows[0];
-    if (!order) return res.status(404).json({ success: 0, message: 'Order not found.' });
-    if (order.status === 'refunded') {
-      return res.status(200).json({ success: 1, message: 'Order already refunded.' });
-    }
-
-    const formData = new URLSearchParams({ key: apiKey, orderid: order_id });
-    const response = await fetch('https://api.smspool.net/sms/cancel', { method: 'POST', body: formData });
-    const data = await response.json();
-
-    if (Number(data.success) === 1) {
-      await turso.execute({
-        sql: "UPDATE sms_orders SET status = 'refunded' WHERE order_id = ? AND status != 'refunded'",
-        args: [order_id]
-      });
-      await turso.execute({
-        sql: 'UPDATE users SET walletBalance = walletBalance + ? WHERE phone = ?',
-        args: [Number(order.charged_ngn), order.user_phone]
-      });
-    }
-
-    return res.status(200).json(data);
-  } catch (err) {
-    console.error('SMS cancel error:', err.message);
-    return res.status(500).json({ success: 0, message: 'Failed to cancel order.' });
-  }
-});
+function computeRetailNgn(wholesaleUsd) {
+    const rawNgn = Number(wholesaleUsd) * SMS_FX_RATE_NGN * (1 + SMS_MARKUP_PERCENT);
+    return Math.ceil(rawNgn / 50) * 50;
+}
 
 let smsCatalogCache = { countries: null, services: null, expiresAt: 0 };
 
 app.get('/api/sms-catalog', async (req, res) => {
-  const apiKey = process.env.SMSPOOL_API_KEY;
-  if (!apiKey) return res.status(500).json({ success: false, message: 'Missing SMSPOOL_API_KEY' });
+    const apiKey = process.env.SMSPOOL_API_KEY;
+    if (!apiKey) return res.status(500).json({ success: false, message: 'Missing SMSPOOL_API_KEY' });
 
-  try {
-    const now = Date.now();
-    if (!smsCatalogCache.countries || !smsCatalogCache.services || now > smsCatalogCache.expiresAt) {
-      const [cRes, sRes] = await Promise.all([
-        fetch(`https://api.smspool.net/country/retrieve_all?key=${encodeURIComponent(apiKey)}`),
-        fetch(`https://api.smspool.net/service/retrieve_all?key=${encodeURIComponent(apiKey)}`)
-      ]);
-      smsCatalogCache = {
-        countries: await cRes.json(),
-        services: await sRes.json(),
-        expiresAt: now + 60 * 60 * 1000
-      };
+    try {
+        const now = Date.now();
+        if (!smsCatalogCache.countries || !smsCatalogCache.services || now > smsCatalogCache.expiresAt) {
+            const [cRes, sRes] = await Promise.all([
+                fetch(`https://api.smspool.net/country/retrieve_all?key=${encodeURIComponent(apiKey)}`),
+                fetch(`https://api.smspool.net/service/retrieve_all?key=${encodeURIComponent(apiKey)}`)
+            ]);
+            smsCatalogCache = {
+                countries: await cRes.json(),
+                services: await sRes.json(),
+                expiresAt: now + 60 * 60 * 1000
+            };
+        }
+        return res.json({
+            success: true,
+            countries: smsCatalogCache.countries,
+            services: smsCatalogCache.services
+        });
+    } catch (err) {
+        console.error('SMS catalog error:', err.message);
+        return res.status(500).json({ success: false, message: 'Failed to load SMS catalog.' });
     }
-    return res.json({
-      success: true,
-      countries: smsCatalogCache.countries,
-      services: smsCatalogCache.services
-    });
-  } catch (err) {
-    console.error('SMS catalog error:', err.message);
-    return res.status(500).json({ success: false, message: 'Failed to load SMS catalog.' });
-  }
 });
 
 app.post('/api/sms-quote', async (req, res) => {
-  const { country, service, pool } = req.body || {};
-  const apiKey = process.env.SMSPOOL_API_KEY;
-  if (!apiKey || !country || !service) {
-    return res.status(400).json({ success: false, available: false, message: 'Country and service are required.' });
-  }
-
-  try {
-    const params = new URLSearchParams({
-      key: apiKey,
-      country: String(country),
-      service: String(service)
-    });
-    if (pool) params.set('pool', String(pool));
-
-    const r = await fetch('https://api.smspool.net/request/price', { method: 'POST', body: params });
-    const d = await r.json();
-    const wholesaleUsd = Number(d?.price ?? d?.high_price ?? 0);
-    if (!Number.isFinite(wholesaleUsd) || wholesaleUsd <= 0) {
-      return res.json({ success: false, available: false, message: 'Currently unavailable for this selection.' });
+    const { country, service, pool } = req.body || {};
+    const apiKey = process.env.SMSPOOL_API_KEY;
+    if (!apiKey || !country || !service) {
+        return res.status(400).json({ success: false, available: false, message: 'Country and service are required.' });
     }
 
-    const fxRate = Number(process.env.SMS_FX_RATE_NGN || SMS_FX_RATE_NGN || 1550);
-    const rawNgn = wholesaleUsd * fxRate * (1 + SMS_MARKUP_PERCENT);
-    const retailNgn = Math.ceil(rawNgn / 50) * 50;
+    try {
+        const params = new URLSearchParams({
+            key: apiKey,
+            country: String(country),
+            service: String(service)
+        });
+        if (pool) params.set('pool', String(pool));
 
-    return res.json({
-      success: true,
-      available: true,
-      retail_ngn: retailNgn,
-      wholesale_usd: wholesaleUsd
-    });
-  } catch (err) {
-    console.error('SMS quote error:', err.message);
-    return res.status(500).json({ success: false, available: false, message: 'Could not check price.' });
-  }
+        const r = await fetch('https://api.smspool.net/request/price', { method: 'POST', body: params });
+        const d = await r.json();
+        const wholesaleUsd = Number(d?.price ?? d?.high_price ?? 0);
+        if (!Number.isFinite(wholesaleUsd) || wholesaleUsd <= 0) {
+            return res.json({ success: false, available: false, message: 'Currently unavailable for this selection.' });
+        }
+
+        const retailNgn = computeRetailNgn(wholesaleUsd);
+        return res.json({
+            success: true,
+            available: true,
+            retail_ngn: retailNgn
+        });
+    } catch (err) {
+        console.error('SMS quote error:', err.message);
+        return res.status(500).json({ success: false, available: false, message: 'Could not check price.' });
+    }
+});
+
+app.post('/api/sms-buy', async (req, res) => {
+    const userPhone = getRequestPhone(req);
+    const { country, service } = req.body || {};
+    const apiKey = process.env.SMSPOOL_API_KEY;
+
+    if (!apiKey) return res.status(500).json({ success: false, message: 'Missing SMSPOOL_API_KEY' });
+    if (!userPhone || !country || !service) {
+        return res.status(400).json({ success: false, message: 'Please log in and select a country and service.' });
+    }
+
+    try {
+        const priceForm = new URLSearchParams({ key: apiKey, country, service });
+        const priceRes = await fetch('https://api.smspool.net/request/price', { method: 'POST', body: priceForm });
+        const priceData = await priceRes.json();
+        const wholesaleUsd = Number(priceData.price || priceData.high_price || 0);
+
+        if (!wholesaleUsd || wholesaleUsd <= 0) {
+            return res.status(400).json({ success: false, message: 'Service currently out of stock or unavailable.' });
+        }
+
+        const chargedNgn = computeRetailNgn(wholesaleUsd);
+
+        const userResult = await turso.execute({ sql: 'SELECT walletBalance FROM users WHERE phone = ?', args: [userPhone] });
+        const user = userResult.rows[0];
+        if (!user) return res.status(404).json({ success: false, message: 'User account not found.' });
+
+        const balance = Number(user.walletBalance || 0);
+        if (balance < chargedNgn) {
+            return res.status(400).json({
+                success: false,
+                message: `Insufficient balance. Need ₦${chargedNgn.toLocaleString()}, you have ₦${balance.toLocaleString()}.`
+            });
+        }
+
+        await turso.execute({
+            sql: 'UPDATE users SET walletBalance = walletBalance - ? WHERE phone = ?',
+            args: [chargedNgn, userPhone]
+        });
+
+        const buyForm = new URLSearchParams({ key: apiKey, country, service, max_price: String(wholesaleUsd) });
+        const buyRes = await fetch('https://api.smspool.net/purchase/sms', { method: 'POST', body: buyForm });
+        const data = await buyRes.json();
+
+        if (Number(data.success) !== 1 || !data.order_id) {
+            await turso.execute({
+                sql: 'UPDATE users SET walletBalance = walletBalance + ? WHERE phone = ?',
+                args: [chargedNgn, userPhone]
+            });
+            return res.status(400).json({
+                success: false,
+                message: data.message || 'Number unavailable right now. Your wallet was refunded.'
+            });
+        }
+
+        await turso.execute({
+            sql: `INSERT INTO sms_orders (order_id, user_phone, country, service, number, wholesale_usd, charged_ngn, status)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, 'pending')`,
+            args: [String(data.order_id), userPhone, String(country), String(service), String(data.number || ''), wholesaleUsd, chargedNgn]
+        });
+
+        return res.status(200).json({
+            success: 1,
+            order_id: data.order_id,
+            number: data.number,
+            expires_in: data.expires_in,
+            charged_ngn: chargedNgn
+        });
+    } catch (err) {
+        console.error('SMS buy error:', err.message);
+        return res.status(500).json({ success: false, message: 'Failed to purchase number.' });
+    }
+});
+
+app.post('/api/sms-check', async (req, res) => {
+    const orderId = String((req.body && req.body.order_id) || '').trim();
+    const apiKey = process.env.SMSPOOL_API_KEY;
+    if (!orderId) return res.status(400).json({ success: 0, message: 'Missing order_id' });
+    if (!apiKey) return res.status(500).json({ success: 0, message: 'Missing SMSPOOL_API_KEY' });
+
+    try {
+        const orderRes = await turso.execute({ sql: 'SELECT * FROM sms_orders WHERE order_id = ?', args: [orderId] });
+        const order = orderRes.rows[0];
+
+        const formData = new URLSearchParams({ key: apiKey, orderid: orderId });
+        const response = await fetch('https://api.smspool.net/sms/check', { method: 'POST', body: formData });
+        const data = await response.json();
+
+        const status = Number(data?.status ?? 0);
+        const smsCode = data?.sms ? String(data.sms).trim() : (order?.sms_code || null);
+        const number = data?.phonenumber || order?.number || null;
+
+        if (order && status === 3 && smsCode && order.status !== 'completed') {
+            await turso.execute({
+                sql: "UPDATE sms_orders SET status = 'completed', sms_code = ? WHERE order_id = ?",
+                args: [smsCode, orderId]
+            });
+        } else if (order && status === 6 && order.status !== 'refunded') {
+            await turso.execute({
+                sql: "UPDATE sms_orders SET status = 'refunded' WHERE order_id = ? AND status != 'refunded'",
+                args: [orderId]
+            });
+            await turso.execute({
+                sql: 'UPDATE users SET walletBalance = walletBalance + ? WHERE phone = ?',
+                args: [Number(order.charged_ngn || 0), order.user_phone]
+            });
+        }
+
+        return res.status(200).json({
+            success: 1,
+            order_id: orderId,
+            number,
+            status,
+            sms: smsCode
+        });
+    } catch (err) {
+        console.error('SMS check error:', err.message);
+        return res.status(500).json({ success: 0, message: 'Failed to check SMS status.' });
+    }
+});
+
+app.post('/api/sms-cancel', async (req, res) => {
+    const { order_id } = req.body || {};
+    const apiKey = process.env.SMSPOOL_API_KEY;
+    if (!order_id) return res.status(400).json({ success: 0, message: 'Missing order_id' });
+
+    try {
+        const orderRes = await turso.execute({ sql: 'SELECT * FROM sms_orders WHERE order_id = ?', args: [order_id] });
+        const order = orderRes.rows[0];
+        if (!order) return res.status(404).json({ success: 0, message: 'Order not found.' });
+        if (order.status === 'refunded') {
+            return res.status(200).json({ success: 1, message: 'Order already refunded.' });
+        }
+
+        const formData = new URLSearchParams({ key: apiKey, orderid: order_id });
+        const response = await fetch('https://api.smspool.net/sms/cancel', { method: 'POST', body: formData });
+        const data = await response.json();
+
+        if (Number(data.success) === 1) {
+            await turso.execute({
+                sql: "UPDATE sms_orders SET status = 'refunded' WHERE order_id = ? AND status != 'refunded'",
+                args: [order_id]
+            });
+            await turso.execute({
+                sql: 'UPDATE users SET walletBalance = walletBalance + ? WHERE phone = ?',
+                args: [Number(order.charged_ngn), order.user_phone]
+            });
+        }
+
+        return res.status(200).json(data);
+    } catch (err) {
+        console.error('SMS cancel error:', err.message);
+        return res.status(500).json({ success: 0, message: 'Failed to cancel order.' });
+    }
 });
 
 app.listen(PORT, () => {
     console.log(`Server running on port ${PORT}`);
 });
-            
